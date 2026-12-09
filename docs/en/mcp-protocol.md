@@ -43,17 +43,25 @@ csilk supports dual MCP transports:
 
 ## 3. Tool Registration & Execution
 
+> The code samples throughout this document are **illustrative pseudocode**
+> describing the architecture and data flow. The authoritative API is
+> `packages/mcp/include/csilk/protocols/mcp.h`; tools are expressed as
+> `csilk_wf_tool_entry_t` entries (name, description, JSON-Schema parameters
+> string, C callback `csilk_wf_tool_fn`, opaque `user_data`) registered with
+> `csilk_mcp_server_register_tool(server, tool)`.
+
 ```c
-typedef struct csilk_mcp_tool_s {
-    char* name;                    // Tool name
-    char* description;             // Tool description
-    cJSON* input_schema;           // JSON Schema definition for arguments
-    int (*execute)(csilk_mcp_session_t* session,
-                   csilk_mcp_tool_call_t* call,
-                   cJSON** result);
-    void* user_data;
-    void (*free)(void* data);
-} csilk_mcp_tool_t;
+// Actual API (csilk_mcp_server_t + csilk_wf_tool_entry_t)
+typedef struct csilk_wf_tool_entry_s {
+    char* name;
+    char* description;
+    char* parameters_json;     /* JSON Schema string */
+    csilk_wf_tool_fn fn;       /* C callback invoked for tool execution */
+    void* user_data;           /* Opaque context forwarded to fn */
+} csilk_wf_tool_entry_t;
+
+// Server registration: tools / resources / prompts / workflows
+int csilk_mcp_server_register_tool(csilk_mcp_server_t* server, csilk_wf_tool_entry_t* tool);
 ```
 
 ---
@@ -62,7 +70,8 @@ typedef struct csilk_mcp_tool_s {
 
 | File | Purpose |
 |------|---------|
-| `contrib/mcp/src/mcp_client.c` | MCP client implementation |
-| `contrib/mcp/src/mcp_server.c` | MCP server implementation |
-| `contrib/mcp/src/mcp_server.c` | Tool registry and schema validation |
-| `examples/mcp/example_mcp.c` | Working MCP server example |
+| `packages/mcp/src/mcp_server.c` | MCP server (stdio / SSE / WS transports, tool/resource/prompt registration, fail-closed auth) |
+| `packages/mcp/src/mcp_jsonrpc.c` | JSON-RPC 2.0 frame handling |
+| `packages/mcp/src/mcp_client.c` | MCP client (stdio subprocess, SSE, WebSocket) |
+| `packages/mcp/src/mcp_stdio_pool.c` | Keyed stdio subprocess pool |
+| `packages/mcp/tests/test_mcp_server_client.c` | Working server + client round-trip test |

@@ -4,6 +4,8 @@
 
 csilk 支持 Model Context Protocol (MCP)，允许 AI 模型通过标准协议访问外部工具和上下文。本文档深入解析 MCP 传输层、工具注册和客户端实现。
 
+> 说明：本文中的 C 代码片段多为**示意性伪代码**（描述架构与数据流，部分 API 名为旧 `contrib/` 时代的签名）。权威接口以 `packages/mcp/include/csilk/protocols/mcp.h` 为准；工具以 `csilk_wf_tool_entry_t`（名称、描述、JSON-Schema 参数串、C 回调 `csilk_wf_tool_fn`、`user_data`）通过 `csilk_mcp_server_register_tool(server, tool)` 注册。§7.2 与 §8 为**未实现的提案**，仅供设计参考。
+
 ---
 
 ## 1. MCP 协议概览
@@ -38,7 +40,7 @@ graph TB
 ### 2.1 STDIO 传输
 
 ```c
-// contrib/mcp/src/mcp_stdio_pool.c
+// packages/mcp/src/mcp_client.c（示意）
 typedef struct csilk_mcp_stdio_s {
     int stdin_fd;
     int stdout_fd;
@@ -80,7 +82,7 @@ int csilk_mcp_client_connect_stdio(csilk_mcp_client_t* client,
 ### 2.2 SSE 传输
 
 ```c
-// contrib/mcp/src/mcp_server.c
+// packages/mcp/src/mcp_server.c（示意）
 typedef struct csilk_mcp_sse_s {
     csilk_io_loop_t* loop;
     csilk_io_tcp_t* server;
@@ -183,41 +185,22 @@ typedef struct csilk_mcp_tool_s {
 
 ### 4.2 工具注册 API
 
-```c
-int csilk_mcp_register_tool(csilk_mcp_session_t* session,
-                             const char* name,
-                             const char* description,
-                             cJSON* schema,
-                             mcp_tool_callback_t callback,
-                             void* user_data) {
-    csilk_mcp_tool_t* tool = calloc(1, sizeof(csilk_mcp_tool_t));
-    tool->name = strdup(name);
-    tool->description = strdup(description);
-    tool->input_schema = schema;
-    tool->execute = callback;
-    tool->user_data = user_data;
-    
-    // 添加到工具列表
-    cJSON_AddItemToArray(session->tools, cJSON_CreateStringReference(name));
-    
-    return 0;
-}
+实际接口（`packages/mcp/include/csilk/protocols/mcp.h`）：
 
-// 示例：注册数据库查询工具
-void register_db_tools(csilk_mcp_session_t* session) {
-    cJSON* schema = cJSON_ParseString("{\"type\":\"object\","
-        "\"properties\":{"
-            "\"query\":{\"type\":\"string\"},"
-            \"limit\":{\"type\":\"integer\"}"
-        "},\"required\":[\"query\"]}");
-    
-    csilk_mcp_register_tool(session,
-        "db_query",
-        "Execute a database query",
-        schema,
-        db_query_callback,
-        NULL);
-}
+```c
+// 工具以 workflow 包的工具条目表达（JSON-Schema 参数串 + C 回调）
+int csilk_mcp_server_register_tool(csilk_mcp_server_t* server, csilk_wf_tool_entry_t* tool);
+
+// 服务器创建与传输
+csilk_mcp_server_t* csilk_mcp_server_new(const char* name, const char* version);
+int csilk_mcp_server_start_stdio(csilk_mcp_server_t* server);                       // 非阻塞 stdio
+int csilk_mcp_server_bind_app(csilk_mcp_server_t* server, csilk_app_t* app, const char* prefix); // SSE/HTTP
+int csilk_mcp_server_bind_ws(csilk_mcp_server_t* server, csilk_app_t* app, const char* ws_path);
+
+// 客户端
+csilk_mcp_client_t* csilk_mcp_client_connect_stdio(const char* command, char* const argv[]);
+char* csilk_mcp_client_call_tool(csilk_mcp_client_t* client, const char* name, const char* args_json);
+int csilk_mcp_client_import_tools(csilk_mcp_client_t* client, csilk_wf_t* wf); // 导入到 workflow
 ```
 
 ---
@@ -316,43 +299,36 @@ static void mcp_sse_handler(csilk_ctx_t* c) {
 
 ## 7. 安全考虑
 
+> 实际实现见 `mcp.h` 认证接口（Bearer token / 自定义 authorizer，默认 fail-closed）。以下小节为旧设计草案，与当前实现不完全对应。
+
 ### 7.1 工具访问控制
 
-```c
-typedef enum {
-    MCP_TOOL_PUBLIC,      // 公开访问
-    MCP_TOOL_AUTHED,      // 需要认证
-    MCP_TOOL_ADMIN        // 仅管理员
-} mcp_tool_access_t;
-
-typedef struct csilk_mcp_tool_s {
-    // ... 原有字段
-    mcp_tool_access_t access;
-} csilk_mcp_tool_t;
-
-// 调用前检查权限
-if (tool->access == MCP_TOOL_AUTHED && !csilk_is_authenticated(c)) {
-    mcp_send_error(req->id, -32000, "Authentication required");
-    return;
-}
-```
-
-### 7.2 速率限制
+HTTP/SSE/WS 传输的实际访问控制（`packages/mcp/include/csilk/protocols/mcp.h`）：
 
 ```c
-// MCP 请求速率限制
-#define MCP_DEFAULT_RATE_LIMIT 60  // 每分钟 60 次
+// Bearer token 认证：未设置 allow_anonymous 时默认拒绝所有请求（fail-closed）
+int csilk_mcp_server_set_auth_token(csilk_mcp_server_t* server, const char* token);
 
-static bool mcp_check_rate_limit(csilk_mcp_session_t* session, 
-                                  const char* client_id) {
-    // 使用滑动窗口限流
-    return csilk_sliding_limiter_check(session->rate_limiter, client_id);
-}
+// 自定义授权回调（返回 0 表示放行，其余返回 401）
+int csilk_mcp_server_set_authorizer(csilk_mcp_server_t* server,
+                                   int (*authorizer)(csilk_ctx_t* c, void* user_data),
+                                   void* user_data);
+
+// 显式允许匿名访问（关闭 fail-closed 默认行为）
+int csilk_mcp_server_set_allow_anonymous(csilk_mcp_server_t* server, int allow);
 ```
+
+> 逐工具粒度的 ACL（public/authed/admin 分级）为旧设计草案，当前未实现。
+
+### 7.2 速率限制（提案，未实现）
+
+> **注意：以下为设计提案，当前代码中不存在滑动窗口限流器。**
 
 ---
 
-## 8. 性能优化
+## 8. 性能优化（提案，未实现）
+
+> **注意：以下小节为设计提案，当前 `packages/mcp` 中不存在批处理与结果缓存实现。**
 
 ### 8.1 批处理
 
@@ -406,7 +382,8 @@ static cJSON* mcp_cached_execute(csilk_mcp_tool_t* tool, cJSON* args) {
 
 | 文件 | 作用 |
 |------|------|
-| `contrib/mcp/src/mcp_client.c` | MCP 客户端实现 |
-| `contrib/mcp/src/mcp_server.c` | MCP 服务器实现 |
-| `contrib/mcp/src/mcp_server.c` | 工具注册表 |
-| `examples/mcp/example_mcp.c` | 使用示例 |
+| `packages/mcp/src/mcp_server.c` | MCP 服务器（stdio / SSE / WS 传输、工具/资源/提示注册、认证） |
+| `packages/mcp/src/mcp_jsonrpc.c` | JSON-RPC 2.0 帧处理 |
+| `packages/mcp/src/mcp_client.c` | MCP 客户端（stdio 子进程、SSE、WebSocket） |
+| `packages/mcp/src/mcp_stdio_pool.c` | 带 key 的 stdio 子进程池 |
+| `packages/mcp/tests/test_mcp_server_client.c` | 服务器 + 客户端往返测试 |
