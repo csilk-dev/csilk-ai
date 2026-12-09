@@ -53,13 +53,8 @@ raft_pick_election_timeout(csilk_raft_node_t* node)
 }
 
 static int
-raft_write_wal_record_fd(csilk_wal_ring_t* ring,
-                         int               fd,
-                         uint64_t          index,
-                         uint64_t          term,
-                         const uint8_t*    data,
-                         size_t            len,
-                         off_t             offset)
+raft_write_wal_record_fd(
+    int fd, uint64_t index, uint64_t term, const uint8_t* data, size_t len, off_t offset)
 {
     if (len > CSILK_RAFT_MAX_FRAME_DATA) {
         return -1;
@@ -91,10 +86,10 @@ raft_write_wal_record_fd(csilk_wal_ring_t* ring,
     iov[iovcnt].iov_len = sizeof(payload_crc);
     iovcnt++;
 
-    if (ring) {
-        return _csilk_raft_wal_append_iov_fd(ring, fd, offset, iov, iovcnt);
+    if (offset >= 0 && lseek(fd, offset, SEEK_SET) < 0) {
+        return -1;
     }
-    return _csilk_raft_wal_append_iov_fd(NULL, fd, offset, iov, iovcnt);
+    return _csilk_raft_wal_writev_all(fd, iov, iovcnt);
 }
 
 static int
@@ -294,7 +289,7 @@ _raft_wal_open_and_recover(csilk_raft_node_t* node)
         return -1;
     }
 
-    if (_csilk_raft_wal_open(&node->wal_store, node->wal_path, 1) != 0) {
+    if (_csilk_raft_wal_open(&node->wal_store, node->wal_path) != 0) {
         return -1;
     }
 
@@ -486,13 +481,8 @@ _raft_wal_compact_prefix_locked(csilk_raft_node_t* node,
         uint64_t offset = 0;
         for (size_t i = 0; i < remain; i++) {
             const csilk_raft_log_entry_t* ent = &node->entries[drop_count + i];
-            if (raft_write_wal_record_fd(node->wal_store.ring,
-                                         tmp_fd,
-                                         ent->index,
-                                         ent->term,
-                                         ent->data,
-                                         ent->len,
-                                         (off_t)offset) != 0) {
+            if (raft_write_wal_record_fd(
+                    tmp_fd, ent->index, ent->term, ent->data, ent->len, (off_t)offset) != 0) {
                 close(tmp_fd);
                 unlink(tmp_path);
                 free(tmp_path);
@@ -912,15 +902,6 @@ csilk_raft_get_log_entry(const csilk_raft_node_t* node,
     return 0;
 }
 
-int
-csilk_raft_wal_is_uring_active(const csilk_raft_node_t* node)
-{
-    if (!node || !node->wal_store.ring) {
-        return 0;
-    }
-    return csilk_wal_ring_is_real_uring(node->wal_store.ring);
-}
-
 size_t
 csilk_raft_append_log_batch(csilk_raft_node_t*    node,
                             const uint8_t* const* data_array,
@@ -950,10 +931,6 @@ csilk_raft_append_log_batch(csilk_raft_node_t*    node,
             break;
         }
         appended++;
-    }
-
-    if (node->wal_store.ring && node->wal_store.fd >= 0 && appended > 0) {
-        (void)csilk_wal_ring_flush(node->wal_store.ring, 0);
     }
 
     if (appended > 0 && out_first_index) {

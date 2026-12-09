@@ -14,7 +14,6 @@
 #include <sys/uio.h>
 
 #include "csilk/core/types.h"
-#include "csilk/messaging/wal_uring.h"
 
 /** @brief Sync durability policy for synchronous WAL handles. */
 typedef enum {
@@ -33,7 +32,7 @@ typedef enum {
  */
 typedef int (*_csilk_raft_wal_scan_cb_t)(int fd, uint64_t offset, uint64_t* next_offset, void* ctx);
 
-/** @brief Synchronous / io_uring-accelerated WAL file handle. */
+/** @brief Synchronous (POSIX/libuv) WAL file handle. */
 typedef struct {
     int                           fd;
     uint64_t                      file_size;
@@ -43,7 +42,6 @@ typedef struct {
     _csilk_raft_wal_sync_policy_t sync_policy;
     size_t                        sync_batch_size;
     uint32_t                      sync_interval_ms;
-    csilk_wal_ring_t*             ring;
 } _csilk_raft_wal_t;
 
 /** @brief Opaque handle for an async group-commit WAL writer thread. */
@@ -62,28 +60,26 @@ CSILK_INTERNAL int      _csilk_raft_wal_mkdir_p(const char* dir);
 CSILK_INTERNAL int _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len);
 CSILK_INTERNAL uint64_t _csilk_raft_wal_now_ms(void);
 
-/* ── Synchronous / io_uring WAL handle operations ───────────────────────── */
+/* ── Synchronous WAL handle operations ─────────────────────────────────── */
 CSILK_INTERNAL void _csilk_raft_wal_handle_init(_csilk_raft_wal_t*            wal,
                                                 _csilk_raft_wal_sync_policy_t sync_policy,
                                                 size_t                        sync_batch_size,
                                                 uint32_t                      sync_interval_ms);
-CSILK_INTERNAL int  _csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path, int use_uring);
+CSILK_INTERNAL int  _csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path);
 CSILK_INTERNAL void _csilk_raft_wal_close(_csilk_raft_wal_t* wal);
-CSILK_INTERNAL int  _csilk_raft_wal_append_iov_fd(
-     csilk_wal_ring_t* ring, int fd, off_t offset, const struct iovec* iov, int iovcnt);
-CSILK_INTERNAL int _csilk_raft_wal_append_iov(_csilk_raft_wal_t*  wal,
-                                              const struct iovec* iov,
-                                              int                 iovcnt,
-                                              size_t              total_bytes,
-                                              uint64_t*           out_offset);
-CSILK_INTERNAL int _csilk_raft_wal_sync(_csilk_raft_wal_t* wal);
-CSILK_INTERNAL int _csilk_raft_wal_maybe_sync(_csilk_raft_wal_t* wal, uint64_t now_ms);
-CSILK_INTERNAL int _csilk_raft_wal_truncate(_csilk_raft_wal_t* wal, uint64_t new_size);
-CSILK_INTERNAL int _csilk_raft_wal_scan_fd(int                       fd,
-                                           uint64_t*                 out_valid_offset,
-                                           int*                      out_need_truncate,
-                                           _csilk_raft_wal_scan_cb_t cb,
-                                           void*                     ctx);
+CSILK_INTERNAL int  _csilk_raft_wal_append_iov(_csilk_raft_wal_t*  wal,
+                                               const struct iovec* iov,
+                                               int                 iovcnt,
+                                               size_t              total_bytes,
+                                               uint64_t*           out_offset);
+CSILK_INTERNAL int  _csilk_raft_wal_sync(_csilk_raft_wal_t* wal);
+CSILK_INTERNAL int  _csilk_raft_wal_maybe_sync(_csilk_raft_wal_t* wal, uint64_t now_ms);
+CSILK_INTERNAL int  _csilk_raft_wal_truncate(_csilk_raft_wal_t* wal, uint64_t new_size);
+CSILK_INTERNAL int  _csilk_raft_wal_scan_fd(int                       fd,
+                                            uint64_t*                 out_valid_offset,
+                                            int*                      out_need_truncate,
+                                            _csilk_raft_wal_scan_cb_t cb,
+                                            void*                     ctx);
 CSILK_INTERNAL int
 _csilk_raft_wal_scan_path(const char* path, _csilk_raft_wal_scan_cb_t cb, void* ctx);
 

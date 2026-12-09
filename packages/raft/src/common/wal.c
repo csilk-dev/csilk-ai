@@ -360,7 +360,7 @@ _csilk_raft_wal_now_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-/* ── Synchronous / io_uring WAL handle ──────────────────────────────────── */
+/* ── Synchronous (POSIX/libuv) WAL handle ─────────────────────────────── */
 
 void
 _csilk_raft_wal_handle_init(_csilk_raft_wal_t*            wal,
@@ -380,7 +380,7 @@ _csilk_raft_wal_handle_init(_csilk_raft_wal_t*            wal,
 }
 
 int
-_csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path, int use_uring)
+_csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path)
 {
     if (!wal || !path || path[0] == '\0') {
         return -1;
@@ -392,9 +392,6 @@ _csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path, int use_uring)
     wal->fd = fd;
     wal->file_size = 0;
     wal->pending_sync_entries = 0;
-    if (use_uring && !wal->ring) {
-        wal->ring = csilk_wal_ring_create(128);
-    }
     return 0;
 }
 
@@ -404,33 +401,10 @@ _csilk_raft_wal_close(_csilk_raft_wal_t* wal)
     if (!wal) {
         return;
     }
-    if (wal->ring) {
-        csilk_wal_ring_destroy(wal->ring);
-        wal->ring = NULL;
-    }
     if (wal->fd >= 0) {
         close(wal->fd);
         wal->fd = -1;
     }
-}
-
-int
-_csilk_raft_wal_append_iov_fd(
-    csilk_wal_ring_t* ring, int fd, off_t offset, const struct iovec* iov, int iovcnt)
-{
-    if (fd < 0 || !iov || iovcnt <= 0) {
-        return -1;
-    }
-    if (ring) {
-        if (csilk_wal_ring_submit_writev(ring, fd, iov, iovcnt, offset) != 0) {
-            return -1;
-        }
-        return (csilk_wal_ring_flush(ring, 1) >= 0) ? 0 : -1;
-    }
-    if (offset >= 0 && lseek(fd, offset, SEEK_SET) < 0) {
-        return -1;
-    }
-    return _csilk_raft_wal_writev_all(fd, iov, iovcnt);
 }
 
 int
@@ -444,7 +418,8 @@ _csilk_raft_wal_append_iov(_csilk_raft_wal_t*  wal,
         return -1;
     }
     uint64_t off = wal->file_size;
-    if (_csilk_raft_wal_append_iov_fd(wal->ring, wal->fd, (off_t)off, iov, iovcnt) != 0) {
+    if (lseek(wal->fd, (off_t)off, SEEK_SET) < 0 ||
+        _csilk_raft_wal_writev_all(wal->fd, iov, iovcnt) != 0) {
         (void)ftruncate(wal->fd, (off_t)off);
         (void)lseek(wal->fd, (off_t)off, SEEK_SET);
         return -1;
@@ -470,15 +445,8 @@ _csilk_raft_wal_sync(_csilk_raft_wal_t* wal)
     if (wal->pending_sync_entries == 0) {
         return 0;
     }
-    if (wal->ring) {
-        if (csilk_wal_ring_submit_fsync(wal->ring, wal->fd, 1) != 0 ||
-            csilk_wal_ring_flush(wal->ring, 1) < 0) {
-            return -1;
-        }
-    } else {
-        if (_csilk_raft_wal_fsync_fd(wal->fd) != 0) {
-            return -1;
-        }
+    if (_csilk_raft_wal_fsync_fd(wal->fd) != 0) {
+        return -1;
     }
     wal->sync_count++;
     wal->pending_sync_entries = 0;

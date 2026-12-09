@@ -13,7 +13,6 @@ find_package(Threads REQUIRED)
 
 set(CSILK_RAFT_SOURCES
     src/common/wal.c
-    src/common/wal_uring.c
     src/raft_wal.c
     src/raft_consensus.c
     src/raft_transport.c
@@ -106,8 +105,7 @@ if(CSILK_BUILD_TESTS)
       test_raft_consensus
       test_raft_failover
       test_raft_snapshot
-      test_raft_membership
-      test_wal_uring)
+      test_raft_membership)
     add_executable(${_t} tests/${_t}.c)
     target_compile_features(${_t} PRIVATE c_std_23)
     target_compile_options(${_t} PRIVATE -Wall -Wextra -UNDEBUG)
