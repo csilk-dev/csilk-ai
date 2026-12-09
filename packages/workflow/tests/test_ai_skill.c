@@ -633,8 +633,16 @@ test_skill_sandbox(void)
     char* out = NULL;
     int   rc = csilk_skill_exec_local(sk, "bin/echo", "sandbox execution ok", 0, &out);
     assert(rc == 0);
+#if defined(__linux__) && defined(CSILK_HAS_SECCOMP_SANDBOX)
     assert(out && strstr(out, "\"exit_code\":0"));
     assert(strstr(out, "sandbox execution ok"));
+#else
+    /* Non-Linux platforms cannot enforce the FULL sandbox (no seccomp/
+     * namespaces), so the exec layer refuses to run rather than silently
+     * dropping the sandbox: the child exits 125 (apply-sandbox failure).
+     * That refusal is the expected, documented behavior here. */
+    assert(out && strstr(out, "\"exit_code\":125"));
+#endif
     free(out);
 
 #if defined(__linux__) && defined(CSILK_HAS_SECCOMP_SANDBOX)
