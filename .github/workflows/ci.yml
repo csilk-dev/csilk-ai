@@ -26,7 +26,7 @@ jobs:
       - name: Checkout csilk
         uses: actions/checkout@v5
         with:
-          repository: quintin-lee/csilk
+          repository: csilk-dev/csilk
           ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
           path: _csilk
 

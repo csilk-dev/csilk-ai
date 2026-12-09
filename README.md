@@ -1,8 +1,8 @@
 # csilk-ai
 
-Standalone AI, Agent Workflow, Vector Index, Consensus (Raft), and MCP extension suite for the [csilk](https://github.com/quintin-lee/csilk) C23 web framework.
+Standalone AI, Agent Workflow, Vector Index, Consensus (Raft), and MCP extension suite for the [csilk](https://github.com/csilk-dev/csilk) C23 web framework.
 
-Extracted from `quintin-lee/csilk` (`contrib/`) with full git history preserved.
+Extracted from `csilk-dev/csilk` (`contrib/`) with full git history preserved.
 
 ## Compatibility
 
