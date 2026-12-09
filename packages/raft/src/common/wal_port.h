@@ -63,7 +63,9 @@ csilk_wal_sync_fd(int fd)
 
 #else /* POSIX (Linux / macOS / MinGW-GNU) */
 
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <unistd.h>
 
 #define CSILK_WAL_HAVE_NATIVE_WRITEV 1
 
