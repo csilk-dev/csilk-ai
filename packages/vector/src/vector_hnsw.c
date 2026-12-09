@@ -454,8 +454,8 @@ _csilk_hnsw_free_node(csilk_hnsw_node_t* n)
  *
  * Allocates and initialises an index for @p dim-dimensional vectors using the
  * given @p metric (1 = L2, 2 = dot product, otherwise cosine). The internal
- * parameters (M, ef_construction, ef_search) are set to fixed defaults and a
- * mutex is initialised for thread-safe access.
+ * parameters (M, ef_construction, ef_search) fall back to the built-in
+ * defaults and a mutex is initialised for thread-safe access.
  *
  * @param dim    Vector dimensionality (must be non-zero).
  * @param metric Distance metric selector (1, 2, or other for cosine).
@@ -464,6 +464,26 @@ _csilk_hnsw_free_node(csilk_hnsw_node_t* n)
  *       _csilk_hnsw_index_free(). */
 csilk_hnsw_index_t*
 _csilk_hnsw_index_new(size_t dim, int metric)
+{
+    return _csilk_hnsw_index_new_cfg(dim, metric, 0, 0, 0);
+}
+
+/**
+ * @brief Create an HNSW index with explicit tuning parameters.
+ *
+ * @p M, @p ef_construction and @p ef_search of 0 (or negative) select the
+ * built-in defaults (16 / 200 / 64). M is clamped to [2, 256] and both ef_*
+ * values to [1, 4096].
+ *
+ * @param dim    Vector dimensionality (must be non-zero).
+ * @param metric Distance metric selector (1, 2, or other for cosine).
+ * @param M              Max neighbours per node (0 = default).
+ * @param ef_construction Candidate list size during insertion (0 = default).
+ * @param ef_search       Candidate list size at query time (0 = default).
+ * @return Newly allocated index, or NULL on invalid @p dim or OOM.
+ */
+csilk_hnsw_index_t*
+_csilk_hnsw_index_new_cfg(size_t dim, int metric, int M, int ef_construction, int ef_search)
 {
     if (dim == 0) {
         return NULL;
@@ -474,11 +494,27 @@ _csilk_hnsw_index_new(size_t dim, int metric)
         return NULL;
     }
 
+    size_t m = (size_t)(M > 0 ? M : 16);
+    if (m < 2) {
+        m = 2;
+    }
+    if (m > 256) {
+        m = 256;
+    }
+    size_t ef_c = (size_t)(ef_construction > 0 ? ef_construction : 200);
+    if (ef_c > 4096) {
+        ef_c = 4096;
+    }
+    size_t ef_s = (size_t)(ef_search > 0 ? ef_search : 64);
+    if (ef_s > 4096) {
+        ef_s = 4096;
+    }
+
     idx->dim = dim;
     idx->metric = metric;
-    idx->M = 16;
-    idx->ef_construction = 200;
-    idx->ef_search = 64;
+    idx->M = m;
+    idx->ef_construction = ef_c;
+    idx->ef_search = ef_s;
     idx->max_level = 0;
     idx->enter_node_id = 0;
     idx->rng_state = 0x9e3779b97f4a7c15ULL;
@@ -499,6 +535,30 @@ _csilk_hnsw_index_new(size_t dim, int metric)
 
     csilk_mutex_init(&idx->mutex);
     return idx;
+}
+
+/**
+ * @brief Update the query-time candidate list size (ef_search) of a mutable
+ *        heap-allocated index.
+ *
+ * @param index  Index handle (may not be a read-only mmap mapping).
+ * @param ef_search New candidate list size (>= 1, clamped to 4096).
+ * @return 0 on success, -1 when @p index is NULL or mmap-mapped, or when
+ *         @p ef_search < 1. */
+int
+_csilk_hnsw_set_ef_search(csilk_hnsw_index_t* index, int ef_search)
+{
+    if (!index || ef_search < 1 || index->is_mmap) {
+        return -1;
+    }
+    size_t ef = (size_t)ef_search;
+    if (ef > 4096) {
+        ef = 4096;
+    }
+    csilk_mutex_lock(&index->mutex);
+    index->ef_search = ef;
+    csilk_mutex_unlock(&index->mutex);
+    return 0;
 }
 
 /**

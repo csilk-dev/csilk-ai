@@ -69,6 +69,51 @@ csilk_vector_db_new_embedded(size_t dim, int metric)
 }
 
 /**
+ * @brief Create an embedded HNSW vector DB with explicit graph/search parameters.
+ *
+ * @param dim    Vector dimensionality (must be non-zero).
+ * @param metric Distance metric selector (1 = L2, 2 = dot product, otherwise cosine).
+ * @param cfg    Tuning parameters (M, ef_construction, ef_search); NULL selects all defaults.
+ * @return Newly allocated DB handle, or NULL on OOM or invalid dimension.
+ * @note The caller owns the handle and must free it with csilk_vector_db_free(). */
+csilk_vector_db_t*
+csilk_vector_db_new_embedded_cfg(size_t dim, int metric, const csilk_hnsw_config_t* cfg)
+{
+    int                 m = cfg ? cfg->M : 0;
+    int                 ef_c = cfg ? cfg->ef_construction : 0;
+    int                 ef_s = cfg ? cfg->ef_search : 0;
+    csilk_hnsw_index_t* index = _csilk_hnsw_index_new_cfg(dim, metric, m, ef_c, ef_s);
+    if (!index) {
+        return NULL;
+    }
+
+    csilk_vector_db_t* db = calloc(1, sizeof(csilk_vector_db_t));
+    if (!db) {
+        _csilk_hnsw_index_free(index);
+        return NULL;
+    }
+
+    db->state = index;
+    return db;
+}
+
+/**
+ * @brief Tune the query-time candidate list size of a heap-allocated embedded HNSW index.
+ *
+ * @param db        Embedded vector DB handle created by csilk_vector_db_new_embedded()
+ *                  or csilk_vector_db_new_embedded_cfg() (not an mmap snapshot or remote driver).
+ * @param ef_search New candidate list size (>= 1, clamped to 4096).
+ * @return 0 on success, -1 when @p db is NULL, a remote/mmap instance, or @p ef_search < 1. */
+int
+csilk_vector_db_set_ef_search(csilk_vector_db_t* db, int ef_search)
+{
+    if (!db || !db->state || db->driver != NULL) {
+        return -1;
+    }
+    return _csilk_hnsw_set_ef_search((csilk_hnsw_index_t*)db->state, ef_search);
+}
+
+/**
  * @brief Open an existing embedded HNSW vector database snapshot using zero-copy mmap.
  *
  * @param filepath Path to snapshot file.

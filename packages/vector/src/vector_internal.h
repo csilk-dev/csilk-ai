@@ -57,6 +57,13 @@ typedef struct {
 
 /** @brief Create a new empty HNSW index. */
 CSILK_INTERNAL csilk_hnsw_index_t* _csilk_hnsw_index_new(size_t dim, int metric);
+/** @brief Create an HNSW index with explicit tuning parameters
+ * (0 selects the built-in defaults for M, ef_construction and ef_search). */
+CSILK_INTERNAL csilk_hnsw_index_t*
+_csilk_hnsw_index_new_cfg(size_t dim, int metric, int M, int ef_construction, int ef_search);
+/** @brief Update ef_search of a mutable heap index. 0 on success, -1 when
+ * the index is mmap-mapped or ef_search < 1. */
+CSILK_INTERNAL int _csilk_hnsw_set_ef_search(csilk_hnsw_index_t* index, int ef_search);
 /** @brief Free an HNSW index and all its nodes. */
 CSILK_INTERNAL void _csilk_hnsw_index_free(csilk_hnsw_index_t* index);
 /** @brief Insert a vector into the index under a document id. */

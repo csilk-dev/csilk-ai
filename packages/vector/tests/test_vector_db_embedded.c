@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "csilk/drivers/vector.h"
 
@@ -50,10 +51,82 @@ test_vector_db_embedded_factory(void)
     printf("test_vector_db_embedded_factory passed\n");
 }
 
+static void
+test_vector_db_embedded_cfg(void)
+{
+    size_t dim = 64;
+
+    csilk_hnsw_config_t cfg;
+    cfg.M = 8;
+    cfg.ef_construction = 32;
+    cfg.ef_search = 16;
+
+    csilk_vector_db_t* db = csilk_vector_db_new_embedded_cfg(dim, 0, &cfg);
+    assert(db != nullptr);
+
+    float* vec = calloc(dim, sizeof(float));
+    for (size_t i = 0; i < dim; i++) {
+        vec[i] = (float)i;
+    }
+
+    csilk_vector_point_t pt;
+    pt.id = "doc_cfg_1";
+    pt.vector = vec;
+    pt.dimension = dim;
+    pt.payload = nullptr;
+    assert(csilk_vector_db_upsert(db, "default", &pt, 1) == 0);
+
+    csilk_vector_search_response_t res;
+    memset(&res, 0, sizeof(res));
+    assert(csilk_vector_db_search(db, "default", vec, dim, 1, &res) == 0);
+    assert(res.count == 1);
+    assert(res.results != nullptr);
+    assert(strcmp(res.results[0].id, "doc_cfg_1") == 0);
+    csilk_vector_search_response_free(&res);
+
+    /* ef_search tuning is only valid on heap-allocated embedded indexes. */
+    assert(csilk_vector_db_set_ef_search(db, 32) == 0);
+    assert(csilk_vector_db_set_ef_search(db, 0) == -1);
+
+    free(vec);
+    csilk_vector_db_free(db);
+
+    /* NULL cfg selects the built-in defaults. */
+    csilk_vector_db_t* db2 = csilk_vector_db_new_embedded_cfg(dim, 0, NULL);
+    assert(db2 != nullptr);
+    assert(csilk_vector_db_set_ef_search(db2, 128) == 0);
+    csilk_vector_db_free(db2);
+
+    /* mmap snapshots are read-only, so tuning must fail closed. */
+    csilk_vector_db_t* dbm = csilk_vector_db_new_embedded_cfg(dim, 0, &cfg);
+    assert(dbm != nullptr);
+    float*               v2 = calloc(dim, sizeof(float));
+    csilk_vector_point_t p2;
+    p2.id = "doc_mmap_1";
+    p2.vector = v2;
+    p2.dimension = dim;
+    p2.payload = nullptr;
+    assert(csilk_vector_db_upsert(dbm, "default", &p2, 1) == 0);
+    free(v2);
+
+    const char* snap = "/tmp/csilk_vector_cfg_test.snap";
+    assert(csilk_vector_db_save_embedded(dbm, snap) == 0);
+    csilk_vector_db_free(dbm);
+
+    csilk_vector_db_t* dbmm = csilk_vector_db_new_embedded_mmap(snap);
+    assert(dbmm != nullptr);
+    assert(csilk_vector_db_set_ef_search(dbmm, 32) == -1);
+    csilk_vector_db_free(dbmm);
+    unlink(snap);
+
+    printf("test_vector_db_embedded_cfg passed\n");
+}
+
 int
 main(void)
 {
     test_vector_db_embedded_factory();
+    test_vector_db_embedded_cfg();
     printf("All test_vector_db_embedded tests passed successfully!\n");
     return 0;
 }

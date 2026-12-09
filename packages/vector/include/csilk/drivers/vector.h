@@ -94,6 +94,47 @@ int csilk_simd_has_avx2(void);
 csilk_vector_db_t* csilk_vector_db_new_embedded(size_t dim, int metric);
 
 /**
+ * @brief HNSW tuning parameters for the embedded vector DB.
+ *
+ * Zero (or negative) fields fall back to the built-in defaults.
+ */
+typedef struct {
+    int M;               /**< Max neighbours per node. 0 -> default 16 (clamped to [2, 256]). */
+    int ef_construction; /**< Candidate list size during insertion. 0 -> default 200
+                          *  (clamped to [1, 4096]). */
+    int ef_search;       /**< Candidate list size at query time. 0 -> default 64
+                          *  (clamped to [1, 4096]). */
+} csilk_hnsw_config_t;
+
+/**
+ * @brief Create an embedded HNSW vector DB with explicit graph/search parameters.
+ *
+ * Unlike csilk_vector_db_new_embedded(), the graph width (M), the insertion
+ * candidate list size (ef_construction) and the query candidate list size
+ * (ef_search) can be tuned. M only takes effect before any vector is
+ * inserted; ef_search can still be changed later with
+ * csilk_vector_db_set_ef_search().
+ *
+ * @param dim     Vector dimension (e.g. 1536).
+ * @param metric  Distance metric: 0=COSINE, 1=L2, 2=IP.
+ * @param cfg     Tuning parameters; NULL selects all defaults.
+ * @return Handle or NULL.
+ */
+csilk_vector_db_t*
+csilk_vector_db_new_embedded_cfg(size_t dim, int metric, const csilk_hnsw_config_t* cfg);
+
+/**
+ * @brief Tune the query-time candidate list size (ef_search) of an existing
+ *        heap-allocated embedded HNSW index.
+ *
+ * @param db        Embedded (non-mmap, non-remote) vector DB handle.
+ * @param ef_search New candidate list size (>= 1, clamped to 4096).
+ * @return 0 on success, -1 when @p db is NULL, a remote driver instance, a
+ *         read-only mmap snapshot, or when @p ef_search < 1.
+ */
+int csilk_vector_db_set_ef_search(csilk_vector_db_t* db, int ef_search);
+
+/**
  * @brief Open an existing embedded HNSW vector database snapshot using zero-copy mmap.
  *
  * Maps the vector index file directly into the process address space without
