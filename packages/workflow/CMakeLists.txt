@@ -158,6 +158,9 @@ install(TARGETS ${_install_targets}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES share/csilk/workflow_ui.html
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/csilk
+)
 install(EXPORT csilk_workflow-targets
     NAMESPACE csilk_workflow::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/csilk_workflow
