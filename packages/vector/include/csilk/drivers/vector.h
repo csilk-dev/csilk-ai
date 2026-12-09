@@ -83,11 +83,15 @@ typedef struct {
 /** @brief Probes CPU support for AVX2 SIMD instructions. */
 int csilk_simd_has_avx2(void);
 
-/** @brief Create a native embedded SIMD HNSW vector database driver.
+/** @brief Create a native embedded SIMD HNSW vector database driver with the
+ *  built-in default parameters (M=16, ef_construction=200, ef_search=64).
  *  @deprecated The embedded HNSW backend is scheduled for extraction into an
- *  external plugin at the next major csilk ABI bump (SOVERSION 6 / v3.0).
- *  New code should go through the driver-agnostic constructor
- *  csilk_vector_db_new("embedded", endpoint, api_key).
+ *  external plugin at the next major csilk ABI bump (SOVERSION 6 / v3.0),
+ *  after which this constructor (and its _cfg/_mmap variants) will live in
+ *  that plugin. Until then the function remains fully supported:
+ *  - call csilk_vector_db_new_embedded_cfg() when you need to tune M / ef_*,
+ *  - do NOT use the generic csilk_vector_db_new("embedded", ...) as a
+ *    substitute: it hard-codes a 1536-dim / cosine default index.
  *  @param dim     Vector dimension (e.g. 1536).
  *  @param metric  Distance metric: 0=COSINE, 1=L2, 2=IP.
  *  @return Handle or NULL. */
