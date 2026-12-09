@@ -8,6 +8,7 @@ Extracted from `csilk-dev/csilk` (`contrib/`) with full git history preserved.
 
 | `csilk-ai` | Required `csilk` | Notes |
 |---|---|---|
+| `v2.1.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | Builds & tests on Linux, macOS; compiles on Windows (UCRT/MSYS2, no stdio-subprocess tests). `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 | `v2.0.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 
 ## Packages & Topological Order
@@ -42,7 +43,7 @@ Consuming from a downstream CMake project:
 
 ```cmake
 find_package(csilk 2.0.0 REQUIRED)
-find_package(csilk_ai 2.0.0 REQUIRED)
-find_package(csilk_workflow 2.0.0 REQUIRED)
+find_package(csilk_ai 2.1.0 REQUIRED)
+find_package(csilk_workflow 2.1.0 REQUIRED)
 target_link_libraries(my_app PRIVATE csilk::app csilk_ai::ai csilk_workflow::workflow)
 ```

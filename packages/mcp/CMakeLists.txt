@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(csilk_mcp VERSION 2.0.0 LANGUAGES C)
+project(csilk_mcp VERSION 2.1.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -9,8 +9,8 @@ option(CSILK_BUILD_TESTS "Build csilk_mcp unit tests" ON)
 option(CSILK_BUILD_FUZZERS "Build csilk_mcp libFuzzer targets (Clang)" OFF)
 
 find_package(csilk 2.0.0 REQUIRED)
-find_package(csilk_ai 2.0.0 REQUIRED)
-find_package(csilk_workflow 2.0.0 REQUIRED)
+find_package(csilk_ai 2.1.0 REQUIRED)
+find_package(csilk_workflow 2.1.0 REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
 
