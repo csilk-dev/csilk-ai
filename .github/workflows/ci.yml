@@ -20,8 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake clang clang-tidy pkg-config git ca-certificates \
-            libuv1-dev libllhttp-dev libnghttp2-dev libssl-dev \
-            zlib1g-dev libsqlite3-dev libyaml-dev libcurl4-openssl-dev
+            libuv1-dev libnghttp2-dev libssl-dev \
+            zlib1g-dev libyaml-dev libcurl4-openssl-dev
 
       - name: Checkout csilk
         uses: actions/checkout@v5
@@ -34,8 +34,9 @@ jobs:
         run: |
           cmake -B _csilk_build -S _csilk \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCSILK_BUILD_STABLE=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCSILK_BUILD_STABLE=OFF \
+            -DCSILK_ENABLE_MQ=ON \
             -DCSILK_BUILD_SHARED=ON \
             -DCSILK_BUILD_TESTS=OFF \
             -DCSILK_BUILD_EXAMPLES=OFF
