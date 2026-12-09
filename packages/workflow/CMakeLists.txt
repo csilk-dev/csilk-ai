@@ -7,6 +7,8 @@ include(CMakePackageConfigHelpers)
 option(CSILK_BUILD_SHARED "Build shared csilk_workflow library" OFF)
 option(CSILK_BUILD_TESTS "Build csilk_workflow unit tests" ON)
 option(CSILK_BUILD_EXAMPLES "Build csilk_workflow examples" OFF)
+option(CSILK_WORKFLOW_UI_AUTO_REGISTER
+       "Auto-register the workflow UI route (GET /workflow/ui) when the library loads" ON)
 set(CSILK_WF_CLUSTER_MAX_BINDINGS "128" CACHE STRING
     "Default maximum active task bindings tracked in csilk_wf_cluster_sm_t (<=65536)")
 
@@ -79,6 +81,9 @@ target_compile_options(csilk_workflow PRIVATE -Wall -Wextra)
 target_compile_definitions(csilk_workflow PRIVATE
     CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
 )
+if(CSILK_WORKFLOW_UI_AUTO_REGISTER)
+  target_compile_definitions(csilk_workflow PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
+endif()
 # Compile the seccomp/namespace skill sandbox on Linux (skill_exec.c checks for
 # the kernel headers itself) so CSILK_SKILL_SANDBOX_* flags are really enforced.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -125,6 +130,9 @@ if(CSILK_BUILD_SHARED)
   target_compile_definitions(csilk_workflow_shared PRIVATE
       CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
   )
+  if(CSILK_WORKFLOW_UI_AUTO_REGISTER)
+    target_compile_definitions(csilk_workflow_shared PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(csilk_workflow_shared PRIVATE CSILK_HAS_SECCOMP_SANDBOX=1)
   endif()

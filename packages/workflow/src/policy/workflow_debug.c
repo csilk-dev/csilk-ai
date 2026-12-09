@@ -24,7 +24,7 @@ wf_register_debug_route_once(void)
         "workflow_debug", "GET", "/api/v1/workflows/debug", csilk_wf_debug_handler);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(CSILK_WORKFLOW_UI_AUTO_REGISTER) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((constructor)) static void
 wf_debug_route_constructor(void)
 {

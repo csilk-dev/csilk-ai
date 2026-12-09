@@ -4,7 +4,9 @@
 #include <string.h>
 
 #include "csilk/app/app.h"
+#include "csilk/core/plugin_spi.h"
 #include "csilk/workflow/dsl.h"
+#include "csilk/workflow/workflow.h"
 #include "test_http_loopback.h"
 
 static void
@@ -42,6 +44,13 @@ test_obs_route_mounting(void)
 
     csilk_wf_t* wf = csilk_wf_new("obs_mount_test");
     assert(wf != nullptr);
+
+    /* Register the subsystem routes explicitly: when the library is built
+     * with -DCSILK_WORKFLOW_UI_AUTO_REGISTER=OFF the load-time constructors
+     * no longer do it. Re-registering an existing name is harmless. */
+    (void)csilk_obs_register_route("workflow_ui", "GET", "/ui", csilk_wf_ui_handler);
+    (void)csilk_obs_register_route(
+        "workflow_debug", "GET", "/api/v1/workflows/debug", csilk_wf_debug_handler);
 
     csilk_app_t* app = csilk_app_new(nullptr);
     assert(app != nullptr);

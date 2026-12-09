@@ -13,6 +13,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(CSILK_WORKFLOW_UI_AUTO_REGISTER)
+
+/*
+ * When the CSILK_WORKFLOW_UI_AUTO_REGISTER build option is enabled the library
+ * registers its observability route ("GET /workflow/ui" ->
+ * csilk_wf_ui_handler, served from share/csilk/workflow_ui.html) at load time.
+ * Build with -DCSILK_WORKFLOW_UI_AUTO_REGISTER=OFF to disable this side
+ * effect and register the route manually:
+ *
+ *     csilk_obs_register_route("workflow_ui", "GET", "/workflow/ui", csilk_wf_ui_handler);
+ */
 static csilk_once_t g_wf_ui_route_once = CSILK_ONCE_INIT;
 
 static void
@@ -28,6 +39,7 @@ wf_ui_route_constructor(void)
     csilk_once(&g_wf_ui_route_once, wf_register_ui_route_once);
 }
 #endif
+#endif /* CSILK_WORKFLOW_UI_AUTO_REGISTER */
 
 /* --- UI Handler --- */
 
@@ -173,7 +185,9 @@ csilk_wf_ui_handler(csilk_ctx_t* c)
 csilk_wf_t*
 csilk_wf_new(const char* name)
 {
+#if defined(CSILK_WORKFLOW_UI_AUTO_REGISTER)
     csilk_once(&g_wf_ui_route_once, wf_register_ui_route_once);
+#endif
     csilk_wf_t* wf = calloc(1, sizeof(csilk_wf_t));
     if (!wf) {
         return NULL;
