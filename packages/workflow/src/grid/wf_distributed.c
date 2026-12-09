@@ -94,28 +94,6 @@ wf_pending_ref(void* item)
     atomic_fetch_add(&wf->pending_completions, 1);
 }
 
-CSILK_INTERNAL int
-_wf_is_safe_exec_id(const char* exec_id)
-{
-    if (!exec_id || exec_id[0] == '\0') {
-        return 0;
-    }
-    size_t len = strlen(exec_id);
-    if (len >= 128) {
-        return 0;
-    }
-    if (strstr(exec_id, "..") != NULL) {
-        return 0;
-    }
-    for (size_t i = 0; i < len; i++) {
-        char c = exec_id[i];
-        if (c == '/' || c == '\\' || (unsigned char)c < 0x20 || (unsigned char)c == 0x7f) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 CSILK_INTERNAL void
 _wf_distributed_unregister(csilk_wf_t* wf)
 {

@@ -737,6 +737,30 @@ void csilk_wf_trace_free(csilk_wf_trace_t* trace);
 void csilk_wf_register_handler(const char* name, csilk_wf_handler_t handler);
 
 /**
+ * @brief Construct a node for a declarative step of a custom @p type.
+ *
+ * Receives the workflow, the step's 'id' and the raw 'config' JSON object
+ * (which may be NULL). Return the created node, or NULL to skip the step.
+ */
+typedef csilk_wf_node_t* (*csilk_wf_type_handler_t)(csilk_wf_t*   wf,
+                                                    const char*   id,
+                                                    csilk_json_t* config_json);
+
+/**
+ * @brief Register a global type resolver for use in declarative workflows.
+ *
+ * @p type must match the 'type' key of a YAML/JSON step. The resolver is
+ * consulted before the generic 'handler' fallback, so resolvers let feature
+ * modules (e.g. the agent domain) contribute new node types without the
+ * core loader depending on them. Must be called before
+ * csilk_wf_from_json() / csilk_wf_load_yaml() are invoked.
+ *
+ * @param type    Unique type name (matches 'type' key in YAML/JSON).
+ * @param handler Node-construction callback.
+ */
+void csilk_wf_register_type_handler(const char* type, csilk_wf_type_handler_t handler);
+
+/**
  * @brief Load a workflow definition from a YAML file.
  * @param path Path to the .yaml or .yml file.
  * @return Workflow handle, or NULL on failure.

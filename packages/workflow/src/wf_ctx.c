@@ -13,6 +13,104 @@
 /* --- Active Context Management --- */
 
 /**
+ * @brief Validates that @p exec_id is safe to use as a WAL file name.
+ *
+ * Rejects empty, over-long, or path-traversal / control-character inputs so
+ * that persistence lookups cannot escape the configured WAL directory.
+ */
+CSILK_INTERNAL int
+_wf_is_safe_exec_id(const char* exec_id)
+{
+    if (!exec_id || exec_id[0] == '\0') {
+        return 0;
+    }
+    size_t len = strlen(exec_id);
+    if (len >= 128) {
+        return 0;
+    }
+    if (strstr(exec_id, "..") != NULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = exec_id[i];
+        if (c == '/' || c == '\\' || (unsigned char)c < 0x20 || (unsigned char)c == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* --- Context Memory Helpers --- */
+
+/**
+ * @brief Allocates memory from the workflow execution context's arena.
+ *
+ * Thread-safe allocation backed by the context arena (guarded by
+ * ctx->arena_mutex). Allocations live until the context is destroyed.
+ *
+ * @param ctx  The workflow execution context (must not be NULL).
+ * @param size Number of bytes to allocate.
+ * @return Pointer to allocated memory, or NULL on NULL ctx / failure.
+ */
+void*
+csilk_wf_alloc(csilk_wf_ctx_t* ctx, size_t size)
+{
+    if (!ctx) {
+        return NULL;
+    }
+    csilk_mutex_lock(&ctx->arena_mutex);
+    void* ptr = csilk_arena_alloc(ctx->arena, size);
+    csilk_mutex_unlock(&ctx->arena_mutex);
+    return ptr;
+}
+
+/**
+ * @brief Duplicates a string into the context arena.
+ *
+ * @param ctx The workflow execution context (must not be NULL).
+ * @param s   Null-terminated source string (may be NULL, returns NULL).
+ * @return Arena-allocated copy of s, or NULL on NULL input / allocation failure.
+ */
+char*
+csilk_wf_strdup(csilk_wf_ctx_t* ctx, const char* s)
+{
+    if (!s) {
+        return NULL;
+    }
+    size_t len = strlen(s);
+    char*  news = csilk_wf_alloc(ctx, len + 1);
+    if (news) {
+        memcpy(news, s, len + 1);
+    }
+    return news;
+}
+
+/**
+ * @brief Creates a csilk_data_t wrapper in the context arena.
+ *
+ * The returned data carries a strdup'd type string and the supplied value
+ * pointer; free_fn and meta are initialized to NULL.
+ *
+ * @param ctx   The workflow execution context (must not be NULL).
+ * @param type  MIME/content type string (will be copied; must not be NULL).
+ * @param value Opaque payload pointer (may be NULL; ownership passes to caller
+ *              to free via free_fn).
+ * @return New csilk_data_t, or NULL on allocation failure.
+ */
+csilk_data_t*
+csilk_wf_data_new(csilk_wf_ctx_t* ctx, const char* type, void* value)
+{
+    csilk_data_t* data = csilk_wf_alloc(ctx, sizeof(csilk_data_t));
+    if (data) {
+        data->type = csilk_wf_strdup(ctx, type);
+        data->value = value;
+        data->free_fn = NULL;
+        data->meta = NULL;
+    }
+    return data;
+}
+
+/**
  * @brief Registers a newly created execution context as active.
  *
  * Adds the context pointer to the workflow's active contexts array in a thread-safe manner.

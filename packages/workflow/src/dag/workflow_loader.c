@@ -23,6 +23,44 @@ typedef struct handler_entry_s {
 
 static handler_entry_t* g_handlers = NULL;
 
+/* --- Global Type-Resolver Registry ---
+ *
+ * Feature modules (the agent sub-target in particular) register node-type
+ * resolvers here so the core loader does not depend on them. Resolvers are
+ * consulted before the generic 'handler' fallback. */
+
+typedef struct type_handler_entry_s {
+    char*                        type;
+    csilk_wf_type_handler_t      handler;
+    struct type_handler_entry_s* next;
+} type_handler_entry_t;
+
+static type_handler_entry_t* g_type_handlers = NULL;
+
+/**
+ * @brief Registers a global type resolver for use by the declarative loader.
+ *
+ * See csilk_wf_register_type_handler() in csilk/workflow/workflow.h for the
+ * public contract.
+ */
+void
+csilk_wf_register_type_handler(const char* type, csilk_wf_type_handler_t handler)
+{
+    if (!type || !handler) {
+        return;
+    }
+    type_handler_entry_t* entry = calloc(1, sizeof(type_handler_entry_t));
+    if (!entry) {
+        CSILK_LOG_E("WorkflowLoader: failed to allocate memory for type handler entry");
+        return;
+    }
+    entry->type = strdup(type);
+    entry->handler = handler;
+    entry->next = g_type_handlers;
+    g_type_handlers = entry;
+    CSILK_LOG_D("WorkflowLoader: registered type handler '%s'", type);
+}
+
 /**
  * @brief Registers a named custom handler for use by the declarative loader.
  *
@@ -69,6 +107,19 @@ find_handler(const char* name)
     return NULL;
 }
 
+static csilk_wf_type_handler_t
+find_type_handler(const char* type)
+{
+    type_handler_entry_t* curr = g_type_handlers;
+    while (curr) {
+        if (strcmp(curr->type, type) == 0) {
+            return curr->handler;
+        }
+        curr = curr->next;
+    }
+    return NULL;
+}
+
 /* --- Unified JSON Parser --- */
 
 static void
@@ -100,8 +151,8 @@ wf_parse_top_options(csilk_wf_t* wf, csilk_json_t* root)
     }
 }
 
-static const char*
-json_get_str_or(csilk_json_t* obj, const char* key1, const char* key2)
+const char*
+_csilk_wf_json_get_str_or(csilk_json_t* obj, const char* key1, const char* key2)
 {
     if (!obj || !csilk_json_is_object(obj)) {
         return NULL;
@@ -145,17 +196,10 @@ wf_parse_node_item(csilk_wf_t* wf, csilk_json_t* item, bool default_handler_type
     csilk_json_t*    cfg_obj = csilk_json_get(item, "config");
     csilk_wf_node_t* node = NULL;
 
-    if (strcmp(type, "ai") == 0 || strcmp(type, "ai_chat") == 0) {
-        csilk_ai_config_t aic = {0};
-        aic.model = json_get_str_or(cfg_obj, "model", NULL);
-        aic.prompt = json_get_str_or(cfg_obj, "prompt", NULL);
-        aic.system_msg = json_get_str_or(cfg_obj, "system_msg", "system_prompt");
-        node = csilk_wf_add_ai(wf, id, &aic);
-    } else if (strcmp(type, "agent_react") == 0) {
-        csilk_agent_react_config_t rcfg = {0};
-        rcfg.model = json_get_str_or(cfg_obj, "model", NULL);
-        rcfg.system_prompt = json_get_str_or(cfg_obj, "system_prompt", "system_msg");
-        node = csilk_wf_add_agent_react(wf, id, &rcfg);
+    csilk_wf_type_handler_t resolver = type ? find_type_handler(type) : NULL;
+    if (resolver) {
+        /* Feature module (e.g. agent) provides this node type. */
+        node = resolver(wf, id, cfg_obj);
     } else {
         csilk_json_t* handler_item = csilk_json_get(item, "handler");
         if (handler_item && csilk_json_is_string(handler_item)) {

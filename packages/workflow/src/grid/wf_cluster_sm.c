@@ -197,6 +197,9 @@ csilk_wf_cluster_bind_raft(csilk_wf_manager_t* mgr, csilk_raft_node_t* raft_node
     slot->node = raft_node;
     csilk_mutex_unlock(&s_binding_mutex);
 
+    /* Detach this binding when the manager is freed (core-side hook). */
+    _csilk_wf_manager_attach_destroy_hook(mgr, _wf_cluster_unbind_mgr);
+
     if (csilk_raft_set_apply_cb(raft_node, wf_sm_on_entry, wf_sm_on_snapshot, slot) != 0) {
         return -1;
     }

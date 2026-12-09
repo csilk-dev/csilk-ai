@@ -763,3 +763,46 @@ csilk_wf_add_vector_search(csilk_wf_t*                         wf,
     }
     return node;
 }
+
+/* --- Declarative-loader type resolvers -------------------------------
+ *
+ * The core loader resolves DSL step types through registered resolvers so
+ * it has no compile-time dependency on the agent domain. When the agent
+ * sub-target is linked, this constructor makes the built-in agent node
+ * types ("ai", "ai_chat", "agent_react") available to csilk_wf_from_json()
+ * / csilk_wf_load_yaml() exactly as before. */
+
+static csilk_wf_node_t*
+wf_resolver_ai(csilk_wf_t* wf, const char* id, csilk_json_t* config_json)
+{
+    csilk_ai_config_t aic = {0};
+    aic.model = _csilk_wf_json_get_str_or(config_json, "model", NULL);
+    aic.prompt = _csilk_wf_json_get_str_or(config_json, "prompt", NULL);
+    aic.system_msg = _csilk_wf_json_get_str_or(config_json, "system_msg", "system_prompt");
+    return csilk_wf_add_ai(wf, id, &aic);
+}
+
+static csilk_wf_node_t*
+wf_resolver_agent_react(csilk_wf_t* wf, const char* id, csilk_json_t* config_json)
+{
+    csilk_agent_react_config_t rcfg = {0};
+    rcfg.model = _csilk_wf_json_get_str_or(config_json, "model", NULL);
+    rcfg.system_prompt = _csilk_wf_json_get_str_or(config_json, "system_prompt", "system_msg");
+    return csilk_wf_add_agent_react(wf, id, &rcfg);
+}
+
+static void
+wf_register_agent_type_resolvers(void)
+{
+    csilk_wf_register_type_handler("ai", wf_resolver_ai);
+    csilk_wf_register_type_handler("ai_chat", wf_resolver_ai);
+    csilk_wf_register_type_handler("agent_react", wf_resolver_agent_react);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void
+wf_ai_type_resolver_constructor(void)
+{
+    wf_register_agent_type_resolvers();
+}
+#endif

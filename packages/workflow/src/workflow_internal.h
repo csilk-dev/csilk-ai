@@ -180,9 +180,15 @@ CSILK_INTERNAL void        _wf_cleanup_stale_ctx(csilk_wf_t* wf, const char* exe
 CSILK_INTERNAL int         _wf_is_safe_exec_id(const char* exec_id);
 CSILK_INTERNAL void        _wf_distributed_unregister(csilk_wf_t* wf);
 struct csilk_wf_manager_s;
-CSILK_INTERNAL void        _wf_cluster_unbind_mgr(struct csilk_wf_manager_s* mgr);
 CSILK_INTERNAL void        _wf_register_debug_route(void);
 CSILK_INTERNAL void        _wf_wal_flush(void);
+/** @brief Grid/cluster sub-target detaches its per-manager binding when a
+ *  manager is freed (grid-side implementation). */
+CSILK_INTERNAL void _wf_cluster_unbind_mgr(struct csilk_wf_manager_s* mgr);
+/** @brief Core-side setter for the manager destroy hook (see
+ *  csilk_wf_manager_s::destroy_hook). */
+CSILK_INTERNAL void _csilk_wf_manager_attach_destroy_hook(struct csilk_wf_manager_s* mgr,
+                                                          void (*hook)(struct csilk_wf_manager_s*));
 enum { CSILK_WF_PTR_REG_CAP = 32 };
 
 typedef struct {
@@ -201,6 +207,11 @@ CSILK_INTERNAL csilk_wf_t* _csilk_wf_parse_json_doc(const char* json_str,
                                                     const char* default_name,
                                                     char*       err_buf,
                                                     size_t      err_len);
+
+/** @brief Shared JSON string getter with two-key fallback (core loader helper,
+ *  reused by feature-module type resolvers). */
+CSILK_INTERNAL const char* _csilk_wf_json_get_str_or(csilk_json_t* obj, const char* key1,
+                                                      const char*  key2);
 // clang-format on
 
 #endif

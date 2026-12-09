@@ -25,6 +25,7 @@ struct csilk_wf_manager_s {
     csilk_wf_managed_entry_t entries[64];
     size_t                   count;
     csilk_mutex_t            mutex;
+    void (*destroy_hook)(struct csilk_wf_manager_s*); /**< Called by csilk_wf_manager_free(). */
 };
 
 /**
@@ -72,8 +73,27 @@ csilk_wf_manager_free(csilk_wf_manager_t* mgr)
     }
     csilk_mutex_unlock(&mgr->mutex);
     csilk_mutex_destroy(&mgr->mutex);
-    _wf_cluster_unbind_mgr(mgr);
+    if (mgr->destroy_hook) {
+        void (*hook)(csilk_wf_manager_t*) = mgr->destroy_hook;
+        mgr->destroy_hook = NULL;
+        hook(mgr);
+    }
     free(mgr);
+}
+
+/**
+ * @brief Attaches a destroy hook invoked by csilk_wf_manager_free().
+ *
+ * Feature modules (the cluster/grid sub-target) use this to detach their own
+ * per-manager state when the manager is destroyed, without the core having a
+ * compile-time dependency on them.
+ */
+void
+_csilk_wf_manager_attach_destroy_hook(csilk_wf_manager_t* mgr, void (*hook)(csilk_wf_manager_t*))
+{
+    if (mgr && hook) {
+        mgr->destroy_hook = hook;
+    }
 }
 
 /**
