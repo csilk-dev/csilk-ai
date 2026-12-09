@@ -113,7 +113,7 @@ target_link_libraries(csilk_workflow_core PUBLIC
     Threads::Threads
 )
 target_link_libraries(csilk_workflow_core PRIVATE ${_csilk_wf_yaml_target})
-if(UNIX AND NOT APPLE)
+if(UNIX)
   target_link_libraries(csilk_workflow_core PUBLIC m)
 endif()
 
@@ -209,7 +209,7 @@ if(CSILK_BUILD_SHARED)
       csilk_raft::raft
       Threads::Threads
   )
-  if(UNIX AND NOT APPLE)
+  if(UNIX)
     target_link_libraries(csilk_workflow_shared PUBLIC m)
   endif()
   list(APPEND _install_targets csilk_workflow_shared)

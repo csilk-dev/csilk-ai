@@ -10,13 +10,16 @@
  */
 
 #include <errno.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "csilk/drivers/ai.h"
 #include "csilk/drivers/ai/tool_registry.h"
@@ -48,12 +51,14 @@ mcp_msg_free(csilk_mcp_msg_t* m)
     free(m);
 }
 
+#ifndef _WIN32
 static int
 mcp_client_spawn_stdio(csilk_mcp_client_t* client)
 {
     if (!client || !client->command) {
         return -1;
     }
+
     if (client->child_pid > 0 && client->pipe_fd[0] >= 0 && client->pipe_fd[1] >= 0) {
         return 0;
     }
@@ -101,6 +106,14 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
     client->child_pid = (int)pid;
     return 0;
 }
+#else
+static int
+mcp_client_spawn_stdio(csilk_mcp_client_t* client)
+{
+    (void)client;
+    return -1; /* stdio subprocess spawning unsupported on Windows */
+}
+#endif
 
 static int
 mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_line)
@@ -108,6 +121,15 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
     if (mcp_client_spawn_stdio(client) != 0) {
         return -1;
     }
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* stdio MCP is unavailable on Windows; spawn() already returned -1, so
+     * this point is unreachable. The #if keeps the POSIX I/O body below from
+     * being compiled for Windows. */
+    (void)req_json;
+    (void)out_line;
+    return -1;
+#else
 
     size_t rlen = strlen(req_json);
     char*  line = malloc(rlen + 2);
@@ -182,6 +204,8 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
     }
     *out_line = buf;
     return 0;
+
+#endif /* _WIN32 */
 }
 
 static int
@@ -493,13 +517,18 @@ csilk_mcp_client_free(csilk_mcp_client_t* client)
     }
 
     if (client->pipe_fd[1] >= 0) {
+#if !defined(_WIN32) || defined(__CYGWIN__)
         close(client->pipe_fd[1]);
+#endif
         client->pipe_fd[1] = -1;
     }
     if (client->pipe_fd[0] >= 0) {
+#if !defined(_WIN32) || defined(__CYGWIN__)
         close(client->pipe_fd[0]);
+#endif
         client->pipe_fd[0] = -1;
     }
+#if !defined(_WIN32) || defined(__CYGWIN__)
     if (client->child_pid > 0) {
         int st = 0;
         if (waitpid(client->child_pid, &st, WNOHANG) != client->child_pid) {
@@ -517,6 +546,10 @@ csilk_mcp_client_free(csilk_mcp_client_t* client)
         }
         client->child_pid = 0;
     }
+#else
+    /* No child process is ever spawned on Windows; nothing to reap. */
+    client->child_pid = 0;
+#endif
 
     free(client->command);
     if (client->argv) {

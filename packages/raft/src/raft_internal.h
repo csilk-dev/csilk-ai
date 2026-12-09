@@ -6,7 +6,12 @@
 #ifndef CSILK_RAFT_INTERNAL_H
 #define CSILK_RAFT_INTERNAL_H
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <netinet/in.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 

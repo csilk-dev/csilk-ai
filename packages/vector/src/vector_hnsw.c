@@ -15,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 #include "vector_internal.h"
 
@@ -587,7 +589,9 @@ _csilk_hnsw_index_free(csilk_hnsw_index_t* index)
         }
         free(index->nodes);
         if (index->mmap_base && index->mmap_size > 0) {
+#if !defined(_WIN32)
             munmap(index->mmap_base, index->mmap_size);
+#endif
             index->mmap_base = NULL;
             index->mmap_size = 0;
         }

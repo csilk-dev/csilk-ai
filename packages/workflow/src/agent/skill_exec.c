@@ -7,20 +7,30 @@
  * @copyright MIT License
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <windows.h>
+/* Windows MAX_PATH is 260; mirror the POSIX 4096 used below. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#endif
 #include "skill_internal.h"
 #include "csilk/core/sys_io.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <time.h>
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #if defined(__linux__)
 #include <sched.h>
@@ -111,6 +121,14 @@ path_within_root(const char* root, const char* path)
 static int
 path_resolve_in_root(const char* root, const char* path, char* out, size_t out_size)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    (void)root;
+    (void)path;
+    (void)out;
+    (void)out_size;
+    return -1; /* realpath()/symlink canonicalization unsupported on Windows */
+#else
+
     char root_real[PATH_MAX];
     if (!realpath(root, root_real)) {
         return -1;
@@ -149,6 +167,8 @@ path_resolve_in_root(const char* root, const char* path, char* out, size_t out_s
         return -1;
     }
     return 0;
+
+#endif
 }
 
 #if defined(__linux__) && defined(CSILK_HAS_SECCOMP_SANDBOX) &&                                    \
@@ -371,6 +391,15 @@ csilk_skill_exec_local(
         *out_result = strdup("{\"error\":\"path escapes exec root\"}");
         return -1;
     }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* Local skill execution needs fork(2)/execve(2); unsupported on
+     * Windows. Fail fast with a machine-readable error. */
+    (void)path;
+    (void)args;
+    (void)timeout_ms;
+    *out_result = strdup("{\"error\":\"local skill execution is not supported on Windows\"}");
+    return -1;
+#else
     char resolved_path[PATH_MAX];
     if (path_resolve_in_root(sk->exec_cfg.root, path, resolved_path, sizeof(resolved_path)) != 0) {
         *out_result = strdup("{\"error\":\"path escapes exec root\"}");
@@ -703,4 +732,5 @@ csilk_skill_exec_local(
     free(argv[0]);
     *out_result = result;
     return 0;
+#endif
 }

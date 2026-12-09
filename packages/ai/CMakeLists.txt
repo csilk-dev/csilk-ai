@@ -73,7 +73,7 @@ target_link_libraries(csilk_ai
     $<BUILD_INTERFACE:${_csilk_ai_cmodel_build_target}>
     $<INSTALL_INTERFACE:${_csilk_ai_cmodel_install_target}>
 )
-if(UNIX AND NOT APPLE)
+if(UNIX)
   target_link_libraries(csilk_ai PUBLIC m ${CMAKE_DL_LIBS})
 endif()
 
@@ -104,7 +104,7 @@ if(CSILK_BUILD_SHARED)
       PRIVATE
       $<BUILD_INTERFACE:${_csilk_ai_cmodel_build_target}>
   )
-  if(UNIX AND NOT APPLE)
+  if(UNIX)
     target_link_libraries(csilk_ai_shared PUBLIC m ${CMAKE_DL_LIBS})
   endif()
   list(APPEND _install_targets csilk_ai_shared)

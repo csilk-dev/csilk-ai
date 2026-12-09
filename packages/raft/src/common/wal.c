@@ -12,12 +12,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32) || defined(__CYGWIN__)
 #include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
 #include "csilk/core/sync.h"
 #include "common/wal.h"
+#include "common/wal_port.h"
 
 typedef struct _csilk_raft_wal_async_task_s {
     int                                  fd;
@@ -141,6 +144,26 @@ _csilk_raft_wal_writev_all(int fd, const struct iovec* iov, int iovcnt)
         return 0;
     }
 
+#if !CSILK_WAL_HAVE_NATIVE_WRITEV
+    /* No vector I/O on this platform: emulate writev with a sequential
+     * write() loop over the iovec chain. */
+    for (int i = 0; i < iovcnt; i++) {
+        const unsigned char* p = (const unsigned char*)iov[i].iov_base;
+        size_t               rem = iov[i].iov_len;
+        while (rem > 0) {
+            ssize_t n = write(fd, p, rem);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return -1;
+            }
+            p += (size_t)n;
+            rem -= (size_t)n;
+        }
+    }
+    return 0;
+#else
     struct iovec  copy[8];
     struct iovec* v = copy;
     if (iovcnt > 8) {
@@ -188,6 +211,7 @@ _csilk_raft_wal_writev_all(int fd, const struct iovec* iov, int iovcnt)
         free(v);
     }
     return 0;
+#endif /* CSILK_WAL_HAVE_NATIVE_WRITEV */
 }
 
 int
@@ -227,20 +251,18 @@ _csilk_raft_wal_fsync_fd(int fd)
     if (fd < 0) {
         return -1;
     }
-    int rc;
-    do {
-#ifdef __APPLE__
-        rc = fsync(fd);
-#else
-        rc = fdatasync(fd);
-#endif
-    } while (rc < 0 && errno == EINTR);
-    return rc == 0 ? 0 : -1;
+    return csilk_wal_sync_fd(fd);
 }
 
 int
 _csilk_raft_wal_fsync_dir(const char* file_path)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* No directory-durability primitive on Windows; NTFS journaling covers
+     * renamed files at system level, so this stays a best-effort no-op. */
+    (void)file_path;
+    return 0;
+#else
     if (!file_path) {
         return -1;
     }
@@ -260,6 +282,7 @@ _csilk_raft_wal_fsync_dir(const char* file_path)
     }
     free(copy);
     return rc;
+#endif
 }
 
 int
@@ -282,7 +305,7 @@ _csilk_raft_wal_mkdir_p(const char* dir)
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+            if (csilk_wal_mkdir2(tmp) < 0 && errno != EEXIST) {
                 free(tmp);
                 return -1;
             }
@@ -290,7 +313,7 @@ _csilk_raft_wal_mkdir_p(const char* dir)
         }
     }
 
-    if (mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+    if (csilk_wal_mkdir2(tmp) < 0 && errno != EEXIST) {
         free(tmp);
         return -1;
     }
@@ -326,7 +349,7 @@ _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len)
         return -1;
     }
 
-    if (fsync(fd) != 0) {
+    if (csilk_wal_sync_fd(fd) != 0) {
         close(fd);
         unlink(tmp_path);
         free(tmp_path);

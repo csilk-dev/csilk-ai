@@ -13,7 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -640,6 +642,7 @@ _csilk_hnsw_mmap_open(const char* filepath)
         return NULL;
     }
 
+#ifndef _WIN32
     int fd = open(filepath, O_RDONLY);
     if (fd < 0) {
         return NULL;
@@ -812,4 +815,7 @@ _csilk_hnsw_mmap_open(const char* filepath)
     }
 
     return index;
+#else
+    return NULL;
+#endif
 }

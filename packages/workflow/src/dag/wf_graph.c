@@ -443,7 +443,11 @@ csilk_wf_set_persistence(csilk_wf_t* wf, const char* wal_dir)
         return;
     }
     wf->wal_dir = strdup(wal_dir);
-    mkdir(wal_dir, 0755);
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    (void)mkdir(wal_dir);
+#else
+    (void)mkdir(wal_dir, 0755);
+#endif
     CSILK_LOG_I("Workflow: enabled WAL persistence in directory '%s'", wal_dir);
 }
 

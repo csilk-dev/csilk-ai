@@ -15,7 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <unistd.h>
 
 #include "csilk/protocols/mcp.h"
 #include "csilk/protocols/websocket.h"

@@ -9,9 +9,10 @@
 #define CSILK_COMMON_WAL_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
-#include <sys/uio.h>
+#include "wal_port.h"
 
 #include "csilk/core/types.h"
 

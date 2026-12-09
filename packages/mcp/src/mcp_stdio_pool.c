@@ -10,15 +10,18 @@
 #include "mcp_internal.h"
 
 #include <errno.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <time.h>
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define CSILK_MCP_STDIO_POOL_CAP 64
 #define CSILK_MCP_STDIO_DEFAULT_MAX 32
@@ -126,6 +129,7 @@ collect_expired_idle_locked(int ttl, csilk_mcp_client_t** out_list, size_t out_c
  * which *does* report an exited child. A reap here is safe because the child is
  * being declared dead: the slot is dropped by the caller either way.
  */
+#ifndef _WIN32
 static bool
 _mcp_child_alive(const csilk_mcp_client_t* c)
 {
@@ -145,6 +149,14 @@ _mcp_child_alive(const csilk_mcp_client_t* c)
     int st = 0;
     return waitpid((pid_t)c->child_pid, &st, WNOHANG) == 0;
 }
+#else
+static bool
+_mcp_child_alive(const csilk_mcp_client_t* c)
+{
+    (void)c;
+    return false; /* no child processes on Windows */
+}
+#endif
 
 /**
  * @brief Detect whether a pooled child has closed its end of the stdio pipe.
@@ -165,9 +177,13 @@ _mcp_pipe_eof(const csilk_mcp_client_t* c)
     if (!c || !c->is_stdio || c->pipe_fd[0] < 0) {
         return false;
     }
+#if !defined(_WIN32) || defined(__CYGWIN__)
     struct pollfd pfd = {.fd = c->pipe_fd[0], .events = POLLIN};
     int           rc = poll(&pfd, 1, 0);
     return rc > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
+#else
+    return false; /* no stdio pipes on Windows */
+#endif
 }
 
 /**

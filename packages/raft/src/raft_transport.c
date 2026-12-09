@@ -7,20 +7,22 @@
  * @copyright MIT License
  */
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <fcntl.h>
+#include <netdb.h>
+#endif
 
 #include "raft_internal.h"
+#include "common/raft_port.h"
 
 int
 _raft_parse_host_port(const char* addr_str, char* out_host, size_t host_cap, uint16_t* out_port)
@@ -113,23 +115,19 @@ raft_transport_loop(void* arg)
         }
 
         if (fd >= 0) {
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 10);
-            if (prc > 0 && (pfd.revents & POLLIN)) {
+            int prc = csilk_raft_poll_one(fd, 10);
+            if (prc > 0) {
                 for (;;) {
                     struct sockaddr_in src_addr = {0};
                     socklen_t          slen = sizeof(src_addr);
                     ssize_t            n = recvfrom(fd,
-                                         rx_buf,
-                                         CSILK_RAFT_RPC_MAX_PACKET,
-                                         0,
-                                         (struct sockaddr*)&src_addr,
-                                         &slen);
+                                                    rx_buf,
+                                                    CSILK_RAFT_RPC_MAX_PACKET,
+                                                    0,
+                                                    (struct sockaddr*)&src_addr,
+                                                    &slen);
                     if (n < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                        if (csilk_raft_err_recoverable()) {
                             break;
                         }
                         break;
@@ -151,8 +149,7 @@ raft_transport_loop(void* arg)
                 }
             }
         } else {
-            struct timespec req = {0, 10000000L};
-            nanosleep(&req, NULL);
+            csilk_raft_msleep(10);
         }
 
         (void)csilk_raft_node_tick(node, 0);
@@ -255,29 +252,25 @@ csilk_raft_node_listen(csilk_raft_node_t* node, const char* bind_addr)
         return -1;
     }
 
+    csilk_raft_wsa_init();
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return -1;
     }
 
-    int opt = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    csilk_raft_set_reuseaddr(fd);
 
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close(fd);
-        return -1;
-    }
+    csilk_raft_set_nonblocking(fd);
 
     if (bind(fd, (const struct sockaddr*)&sin, sizeof(sin)) != 0) {
-        close(fd);
+        csilk_raft_close_socket(fd);
         return -1;
     }
 
     struct sockaddr_in bound = {0};
     socklen_t          blen = sizeof(bound);
     if (getsockname(fd, (struct sockaddr*)&bound, &blen) != 0) {
-        close(fd);
+        csilk_raft_close_socket(fd);
         return -1;
     }
 
@@ -299,7 +292,7 @@ csilk_raft_node_listen(csilk_raft_node_t* node, const char* bind_addr)
         node->transport_stop = 0;
     }
     if (node->listen_fd >= 0) {
-        close(node->listen_fd);
+        csilk_raft_close_socket(node->listen_fd);
     }
     node->listen_fd = fd;
     node->listen_port = ntohs(bound.sin_port);
@@ -378,7 +371,7 @@ csilk_raft_node_stop(csilk_raft_node_t* node)
     csilk_mutex_lock(&node->mutex);
     node->transport_running = 0;
     if (node->listen_fd >= 0) {
-        close(node->listen_fd);
+        csilk_raft_close_socket(node->listen_fd);
         node->listen_fd = -1;
         node->listen_port = 0;
     }

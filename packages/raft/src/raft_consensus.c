@@ -6,14 +6,18 @@
  */
 
 #include <errno.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include "raft_internal.h"
+#include "common/raft_port.h"
 
 #define RAFT_MAX_ENTRIES_PER_AE 32U
 #ifndef CSILK_RAFT_MTU_BYTES
@@ -122,7 +126,7 @@ raft_send_packet_locked(csilk_raft_node_t* node,
                    0,
                    (const struct sockaddr*)&peer->addr_in,
                    sizeof(peer->addr_in));
-    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    if (r < 0 && !csilk_raft_err_recoverable()) {
         /* Network error — back off peer's next_index to trigger resend on
          * the next heartbeat cycle.  This handles UDP packet loss and
          * transient host unreachable conditions without crashing the
@@ -389,7 +393,7 @@ _raft_broadcast_append_entries_locked(csilk_raft_node_t* node)
         ae.entry_count = (uint32_t)count;
 
         const csilk_raft_log_entry_t* slice = (count > 0) ? &node->entries[start_pos] : NULL;
-        int                           plen = _raft_rpc_encode_ae_req(&ae,
+        int plen = _raft_rpc_encode_ae_req(&ae,
                                            slice,
                                            count,
                                            tx_buf + sizeof(csilk_raft_hdr_t),
@@ -840,17 +844,18 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
         node->snap_rx_term = 0;
     }
 
-send_reply: {
-    uint8_t body[sizeof(csilk_raft_is_resp_t)];
-    int     blen = _raft_rpc_encode_is_resp(&resp, body, sizeof(body));
-    (void)raft_encode_reply(CSILK_RAFT_MSG_INSTALL_SNAPSHOT_RESP,
-                            node->current_term,
-                            body,
-                            blen,
-                            out_reply,
-                            out_cap,
-                            out_reply_len);
-}
+send_reply:
+    {
+        uint8_t body[sizeof(csilk_raft_is_resp_t)];
+        int     blen = _raft_rpc_encode_is_resp(&resp, body, sizeof(body));
+        (void)raft_encode_reply(CSILK_RAFT_MSG_INSTALL_SNAPSHOT_RESP,
+                                node->current_term,
+                                body,
+                                blen,
+                                out_reply,
+                                out_cap,
+                                out_reply_len);
+    }
 }
 
 static void

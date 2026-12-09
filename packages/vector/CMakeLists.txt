@@ -34,7 +34,7 @@ target_include_directories(csilk_vector PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
 target_link_libraries(csilk_vector PUBLIC csilk::runtime csilk::base CURL::libcurl)
-if(UNIX AND NOT APPLE)
+if(UNIX)
   target_link_libraries(csilk_vector PUBLIC m)
 endif()
 
@@ -57,7 +57,7 @@ if(CSILK_BUILD_SHARED)
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   )
   target_link_libraries(csilk_vector_shared PUBLIC csilk::runtime csilk::base CURL::libcurl)
-  if(UNIX AND NOT APPLE)
+  if(UNIX)
     target_link_libraries(csilk_vector_shared PUBLIC m)
   endif()
   list(APPEND _install_targets csilk_vector_shared)
