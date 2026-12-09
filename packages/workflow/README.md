@@ -34,6 +34,32 @@ find_package(csilk_workflow REQUIRED)
 target_link_libraries(my_app PRIVATE csilk_workflow::workflow)
 ```
 
+## Build Targets
+
+The package builds three domain libraries plus a convenience umbrella:
+
+| Target | Contents | Extra dependencies |
+|---|---|---|
+| `csilk_workflow::core` | DAG engine, YAML/JSON loader, persistence, tracing, UI/debug routes | `csilk::app/http/runtime/base/mq` |
+| `csilk_workflow::agent` | ReAct loop, agent nodes, skill sandbox, tool registry, WASM node | core, `csilk_ai`, `csilk_vector`, `csilk::mq` |
+| `csilk_workflow::grid` | Work-stealing grid, Raft cluster state machine, distributed execution | core, `csilk_raft`, `csilk::mq` |
+| `csilk_workflow::workflow` | **Umbrella** (INTERFACE) linking all three; default downstream target | — |
+| `csilk_workflow::workflow_shared` | Single `.so` embedding all three (only with `CSILK_BUILD_SHARED=ON`) | — |
+
+Notes:
+
+- Keep linking `csilk_workflow::workflow` unless you need to drop a whole
+  domain from the link. The umbrella links the agent and grid archives
+  whole-archive so their load-time constructors (loader type resolvers such
+  as `ai_chat` / `agent_react`, UI/debug route registration) are not
+  dead-stripped from static consumers.
+- Linking the sub-targets directly (e.g. core + grid only) works, but the
+  agent-provided DSL node types (`ai`, `ai_chat`, `agent_react`) have no
+  resolver in that case: such steps are skipped with a warning unless you
+  register your own resolvers via `csilk_wf_register_type_handler()`.
+- With `-DCSILK_WORKFLOW_UI_AUTO_REGISTER=OFF` no route is auto-registered
+  by any target (see the UI Route Side Effect section below).
+
 ## UI Route Side Effect
 
 By default the library registers two observability routes when the

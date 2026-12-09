@@ -7,6 +7,6 @@ Name: csilk-workflow
 Description: AI workflow DAG engine, YAML DSL, ReAct loop, Agent Skill, and Grid scheduler for csilk
 Version: @PROJECT_VERSION@
 Requires: csilk-app csilk-http csilk-runtime csilk-base csilk-mq csilk-ai csilk-vector csilk-raft
-Libs: -L${libdir} -lcsilk_workflow -lpthread
+Libs: -L${libdir} -lcsilk_workflow_core -lcsilk_workflow_agent -lcsilk_workflow_grid -lpthread
 Libs.private: -lyaml -lm
 Cflags: -I${includedir}

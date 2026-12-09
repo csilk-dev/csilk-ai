@@ -43,17 +43,22 @@ else()
   set(_csilk_wf_yaml_target csilk::yaml)
 endif()
 
-set(CSILK_WORKFLOW_SOURCES
+set(CSILK_WORKFLOW_CORE_SOURCES
     src/common/wal.c
     src/wf_ctx.c
     src/dag/wf_graph.c
     src/dag/wf_node.c
     src/dag/wf_run.c
     src/dag/wf_resume.c
-    src/dag/wf_grid.c
     src/dag/workflow_loader.c
     src/dag/workflow_dsl.c
     src/dag/workflow_manager.c
+    src/policy/wf_monitor.c
+    src/policy/wf_trace.c
+    src/policy/workflow_wal.c
+    src/policy/workflow_debug.c
+)
+set(CSILK_WORKFLOW_AGENT_SOURCES
     src/agent/wf_ai_utils.c
     src/agent/wf_ai_nodes.c
     src/agent/wf_ai_agents.c
@@ -62,62 +67,123 @@ set(CSILK_WORKFLOW_SOURCES
     src/agent/skill_remote.c
     src/agent/skill_exec.c
     src/agent/wf_tools.c
-    src/policy/wf_distributed.c
-    src/policy/wf_monitor.c
-    src/policy/wf_trace.c
-    src/policy/workflow_wal.c
-    src/policy/workflow_debug.c
-    src/policy/wf_cluster_sm.c
+)
+set(CSILK_WORKFLOW_GRID_SOURCES
+    src/grid/wf_grid.c
+    src/grid/wf_cluster_sm.c
+    src/grid/wf_distributed.c
 )
 
-add_library(csilk_workflow STATIC ${CSILK_WORKFLOW_SOURCES})
-add_library(csilk_workflow::workflow ALIAS csilk_workflow)
-set_target_properties(csilk_workflow PROPERTIES
+# --- Domain sub-targets ----------------------------------------------------
+#
+# The package builds three domain libraries plus a convenience umbrella:
+#
+#   csilk_workflow::core    DAG engine, DSL/loader, persistence, tracing, UI
+#   csilk_workflow::agent   ReAct loop, agent nodes, skills, tool registry
+#   csilk_workflow::grid    work-stealing grid, Raft cluster state machine
+#   csilk_workflow::workflow INTERFACE umbrella linking all three
+#
+# Downstream projects keep linking csilk_workflow::workflow; link the
+# sub-targets directly to pull in only the domains they use.
+
+add_library(csilk_workflow_core STATIC ${CSILK_WORKFLOW_CORE_SOURCES})
+add_library(csilk_workflow::core ALIAS csilk_workflow_core)
+set_target_properties(csilk_workflow_core PROPERTIES
+    OUTPUT_NAME csilk_workflow_core
     POSITION_INDEPENDENT_CODE ON
-    EXPORT_NAME workflow
+    EXPORT_NAME core
 )
-target_compile_features(csilk_workflow PUBLIC c_std_23)
-target_compile_options(csilk_workflow PRIVATE -Wall -Wextra)
-target_compile_definitions(csilk_workflow PRIVATE
-    CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
-)
+target_compile_features(csilk_workflow_core PUBLIC c_std_23)
+target_compile_options(csilk_workflow_core PRIVATE -Wall -Wextra)
 if(CSILK_WORKFLOW_UI_AUTO_REGISTER)
-  target_compile_definitions(csilk_workflow PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
+  target_compile_definitions(csilk_workflow_core PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
 endif()
-# Compile the seccomp/namespace skill sandbox on Linux (skill_exec.c checks for
-# the kernel headers itself) so CSILK_SKILL_SANDBOX_* flags are really enforced.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_compile_definitions(csilk_workflow PRIVATE CSILK_HAS_SECCOMP_SANDBOX=1)
-endif()
-target_include_directories(csilk_workflow PUBLIC
+target_include_directories(csilk_workflow_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
-target_link_libraries(csilk_workflow PUBLIC
+target_link_libraries(csilk_workflow_core PUBLIC
     csilk::app
     csilk::http
     csilk::runtime
     csilk::base
     csilk::mq
-    csilk_ai::ai
-    csilk_vector::vector
-    csilk_raft::raft
     Threads::Threads
 )
-target_link_libraries(csilk_workflow PRIVATE ${_csilk_wf_yaml_target})
+target_link_libraries(csilk_workflow_core PRIVATE ${_csilk_wf_yaml_target})
 if(UNIX AND NOT APPLE)
-  target_link_libraries(csilk_workflow PUBLIC m)
+  target_link_libraries(csilk_workflow_core PUBLIC m)
 endif()
 
-set(_install_targets csilk_workflow)
+add_library(csilk_workflow_agent STATIC ${CSILK_WORKFLOW_AGENT_SOURCES})
+add_library(csilk_workflow::agent ALIAS csilk_workflow_agent)
+set_target_properties(csilk_workflow_agent PROPERTIES
+    OUTPUT_NAME csilk_workflow_agent
+    POSITION_INDEPENDENT_CODE ON
+    EXPORT_NAME agent
+)
+target_compile_features(csilk_workflow_agent PUBLIC c_std_23)
+target_compile_options(csilk_workflow_agent PRIVATE -Wall -Wextra)
+# Compile the seccomp/namespace skill sandbox on Linux (skill_exec.c checks
+# for the kernel headers itself) so CSILK_SKILL_SANDBOX_* flags are enforced.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(csilk_workflow_agent PRIVATE CSILK_HAS_SECCOMP_SANDBOX=1)
+endif()
+target_include_directories(csilk_workflow_agent PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(csilk_workflow_agent PUBLIC
+    csilk_workflow::core
+    csilk_ai::ai
+    csilk_vector::vector
+    csilk::mq
+)
+
+add_library(csilk_workflow_grid STATIC ${CSILK_WORKFLOW_GRID_SOURCES})
+add_library(csilk_workflow::grid ALIAS csilk_workflow_grid)
+set_target_properties(csilk_workflow_grid PROPERTIES
+    OUTPUT_NAME csilk_workflow_grid
+    POSITION_INDEPENDENT_CODE ON
+    EXPORT_NAME grid
+)
+target_compile_features(csilk_workflow_grid PUBLIC c_std_23)
+target_compile_options(csilk_workflow_grid PRIVATE -Wall -Wextra)
+target_compile_definitions(csilk_workflow_grid PRIVATE
+    CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
+)
+target_include_directories(csilk_workflow_grid PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(csilk_workflow_grid PUBLIC
+    csilk_workflow::core
+    csilk_raft::raft
+    csilk::mq
+)
+
+# --- Umbrella target (keeps the historical csilk_workflow::workflow name) ---
+add_library(csilk_workflow INTERFACE)
+add_library(csilk_workflow::workflow ALIAS csilk_workflow)
+set_target_properties(csilk_workflow PROPERTIES EXPORT_NAME workflow)
+#
+# The agent and grid domains auto-register loader type resolvers / cluster
+# state via GCC/Clang constructors. In static (archive) consumption those
+# objects are dead-stripped unless forced in, so the umbrella links them
+# whole-archive — mirroring csilk's WHOLE_ARCHIVE pattern for openapi.
+target_link_libraries(csilk_workflow INTERFACE
+    csilk_workflow::core
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,csilk_workflow::agent>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,csilk_workflow::grid>
+)
+
+set(_install_targets csilk_workflow csilk_workflow_core csilk_workflow_agent csilk_workflow_grid)
 if(_csilk_wf_yaml_target STREQUAL "csilk_wf_yaml")
   list(APPEND _install_targets csilk_wf_yaml)
 endif()
 
 if(CSILK_BUILD_SHARED)
-  add_library(csilk_workflow_shared SHARED ${CSILK_WORKFLOW_SOURCES})
+  add_library(csilk_workflow_shared SHARED src/csilk_workflow_shared_stub.c)
   add_library(csilk_workflow::workflow_shared ALIAS csilk_workflow_shared)
   set_target_properties(csilk_workflow_shared PROPERTIES
       OUTPUT_NAME csilk_workflow
@@ -126,21 +192,11 @@ if(CSILK_BUILD_SHARED)
       EXPORT_NAME workflow_shared
   )
   target_compile_features(csilk_workflow_shared PUBLIC c_std_23)
-  target_compile_options(csilk_workflow_shared PRIVATE -Wall -Wextra)
-  target_compile_definitions(csilk_workflow_shared PRIVATE
-      CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
-  )
-  if(CSILK_WORKFLOW_UI_AUTO_REGISTER)
-    target_compile_definitions(csilk_workflow_shared PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
-  endif()
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(csilk_workflow_shared PRIVATE CSILK_HAS_SECCOMP_SANDBOX=1)
-  endif()
-  target_include_directories(csilk_workflow_shared PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-      PRIVATE
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+  # Single .so embedding all three domain archives (stable soname surface).
+  target_link_libraries(csilk_workflow_shared PRIVATE
+      csilk_workflow_core
+      csilk_workflow_agent
+      csilk_workflow_grid
   )
   target_link_libraries(csilk_workflow_shared PUBLIC
       csilk::app
@@ -153,7 +209,6 @@ if(CSILK_BUILD_SHARED)
       csilk_raft::raft
       Threads::Threads
   )
-  target_link_libraries(csilk_workflow_shared PRIVATE ${_csilk_wf_yaml_target})
   if(UNIX AND NOT APPLE)
     target_link_libraries(csilk_workflow_shared PUBLIC m)
   endif()
