@@ -84,7 +84,10 @@ typedef struct {
 int csilk_simd_has_avx2(void);
 
 /** @brief Create a native embedded SIMD HNSW vector database driver.
- *  @deprecated Scheduled for external plugin extraction in SOVERSION 4 (v2.0).
+ *  @deprecated The embedded HNSW backend is scheduled for extraction into an
+ *  external plugin at the next major csilk ABI bump (SOVERSION 6 / v3.0).
+ *  New code should go through the driver-agnostic constructor
+ *  csilk_vector_db_new("embedded", endpoint, api_key).
  *  @param dim     Vector dimension (e.g. 1536).
  *  @param metric  Distance metric: 0=COSINE, 1=L2, 2=IP.
  *  @return Handle or NULL. */
