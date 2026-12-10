@@ -589,8 +589,12 @@ _csilk_hnsw_index_free(csilk_hnsw_index_t* index)
         }
         free(index->nodes);
         if (index->mmap_base && index->mmap_size > 0) {
-#if !defined(_WIN32)
-            munmap(index->mmap_base, index->mmap_size);
+            _csilk_hnsw_unmap_readonly(index->mmap_base,
+                                       index->mmap_size,
+#if defined(_WIN32) && !defined(__CYGWIN__)
+                                       index->mmap_map);
+#else
+                                       NULL);
 #endif
             index->mmap_base = NULL;
             index->mmap_size = 0;

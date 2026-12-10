@@ -19,7 +19,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <windows.h>
+#endif
+
 #include "vector_internal.h"
+
+/* ── Platform read-only file mapping helpers ──────────────────────────
+ * _csilk_hnsw_map_readonly() maps @p filepath read-only into memory and
+ * reports the mapping base/size.  On POSIX this is a single PROT_READ,
+ * MAP_SHARED mmap; on Windows it is a CreateFileMapping + MapViewOfFile
+ * pair whose mapping handle is retained in @p map_handle for teardown.
+ * _csilk_hnsw_unmap_readonly() is the exact inverse.  Both are no-ops on
+ * failure-safe paths so the shared validation logic below stays platform
+ * agnostic.
+ *
+ * @param[out] map_handle  Opaque platform handle (POSIX: unused; Windows:
+ *                         the CreateFileMapping HANDLE). */
+CSILK_INTERNAL void
+_csilk_hnsw_unmap_readonly(void* base, size_t size, void* map_handle);
 
 #define CSILK_HNSW_MAGIC 0x57534E48U /* "HNSW" */
 #define CSILK_HNSW_VERSION_1 1U
@@ -45,6 +63,85 @@ typedef struct {
     uint64_t file_size;        /* expected total file size in bytes */
     uint8_t  reserved[40];     /* pad header struct to 128 bytes */
 } csilk_hnsw_header_v2_t;
+
+/* Platform read-only file-mapping helpers (see _csilk_hnsw_mmap_open()).
+ * The type csilk_hnsw_header_v2_t above is required for the size checks. */
+static int
+_csilk_hnsw_map_readonly(const char* filepath, void** base, size_t* size, void** map_handle)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    HANDLE fh =
+        CreateFileA(filepath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                    NULL);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(fh, &li)) {
+        CloseHandle(fh);
+        return -1;
+    }
+    size_t sz = (size_t)li.QuadPart;
+    if (sz < sizeof(csilk_hnsw_header_v2_t)) {
+        CloseHandle(fh);
+        return -1;
+    }
+    HANDLE map = CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+    void*  b = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CloseHandle(fh);
+    if (!map || !b) {
+        if (map) {
+            CloseHandle(map);
+        }
+        return -1;
+    }
+    *base = b;
+    *size = sz;
+    if (map_handle) {
+        *map_handle = (void*)map;
+    }
+    return 0;
+#else
+    int fd = open(filepath, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(csilk_hnsw_header_v2_t)) {
+        close(fd);
+        return -1;
+    }
+    void* b = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (b == MAP_FAILED) {
+        return -1;
+    }
+    *base = b;
+    *size = (size_t)st.st_size;
+    if (map_handle) {
+        *map_handle = NULL;
+    }
+    return 0;
+#endif
+}
+
+void
+_csilk_hnsw_unmap_readonly(void* base, size_t size, void* map_handle)
+{
+    if (!base) {
+        return;
+    }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    UnmapViewOfFile(base);
+    if (map_handle) {
+        CloseHandle((HANDLE)map_handle);
+    }
+#else
+    (void)size;
+    (void)map_handle;
+    munmap(base, size);
+#endif
+}
 
 typedef struct {
     uint32_t id;
@@ -642,27 +739,16 @@ _csilk_hnsw_mmap_open(const char* filepath)
         return NULL;
     }
 
-#ifndef _WIN32
-    int fd = open(filepath, O_RDONLY);
-    if (fd < 0) {
-        return NULL;
-    }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(csilk_hnsw_header_v2_t)) {
-        close(fd);
-        return NULL;
-    }
-
-    void* base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (base == MAP_FAILED) {
+    void*  base = NULL;
+    size_t file_size = 0;
+    void*  map_handle = NULL;
+    if (_csilk_hnsw_map_readonly(filepath, &base, &file_size, &map_handle) != 0) {
         return NULL;
     }
 
     const csilk_hnsw_header_v2_t* hdr = (const csilk_hnsw_header_v2_t*)base;
     if (hdr->magic != CSILK_HNSW_MAGIC || hdr->version != CSILK_HNSW_VERSION_2) {
-        munmap(base, (size_t)st.st_size);
+        _csilk_hnsw_unmap_readonly(base, file_size, map_handle);
         return NULL;
     }
 
@@ -671,7 +757,7 @@ _csilk_hnsw_mmap_open(const char* filepath)
     uint32_t m = hdr->M;
     int32_t  max_level = hdr->max_level;
     uint32_t enter_id = hdr->enter_id;
-    uint64_t file_len = (uint64_t)st.st_size;
+    uint64_t file_len = (uint64_t)file_size;
     uint64_t min_stride = (uint64_t)dim * sizeof(float);
 
     if (dim == 0 || dim > HNSW_MAX_DIM || m == 0 || m > HNSW_MAX_M || node_count > HNSW_MAX_NODES ||
@@ -685,13 +771,13 @@ _csilk_hnsw_mmap_open(const char* filepath)
         (hdr->stride_bytes & 3u) != 0 ||
         (uint64_t)node_count * (uint64_t)hdr->stride_bytes > file_len - hdr->vector_offset ||
         hdr->string_offset > hdr->graph_offset || hdr->graph_offset > file_len) {
-        munmap(base, (size_t)st.st_size);
+        _csilk_hnsw_unmap_readonly(base, file_size, map_handle);
         return NULL;
     }
 
     csilk_hnsw_index_t* index = calloc(1, sizeof(csilk_hnsw_index_t));
     if (!index) {
-        munmap(base, (size_t)st.st_size);
+        _csilk_hnsw_unmap_readonly(base, file_size, map_handle);
         return NULL;
     }
 
@@ -705,8 +791,11 @@ _csilk_hnsw_mmap_open(const char* filepath)
     index->node_count = node_count;
     index->node_capacity = node_count;
     index->mmap_base = base;
-    index->mmap_size = (size_t)st.st_size;
+    index->mmap_size = file_size;
     index->is_mmap = 1;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    index->mmap_map = map_handle; /* so _csilk_hnsw_index_free() can release it */
+#endif
 
     if (hdr->metric == 1) {
         index->dist_fn = _csilk_simd_l2_distance;
@@ -728,7 +817,7 @@ _csilk_hnsw_mmap_open(const char* filepath)
     }
 
     const uint8_t*                   bptr = (const uint8_t*)base;
-    const uint8_t*                   end_ptr = bptr + (size_t)st.st_size;
+    const uint8_t*                   end_ptr = bptr + file_size;
     const char*                      str_ptr = (const char*)(bptr + hdr->string_offset);
     size_t                           str_bytes = (size_t)(hdr->graph_offset - hdr->string_offset);
     size_t                           graph_bytes = (size_t)(file_len - hdr->graph_offset);
@@ -815,7 +904,4 @@ _csilk_hnsw_mmap_open(const char* filepath)
     }
 
     return index;
-#else
-    return NULL;
-#endif
 }

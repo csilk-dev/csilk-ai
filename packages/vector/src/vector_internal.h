@@ -63,6 +63,9 @@ typedef struct {
     void*               mmap_base;
     size_t              mmap_size;
     int                 is_mmap;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    void* mmap_map; /* HANDLE from CreateFileMapping (valid while is_mmap) */
+#endif
 } csilk_hnsw_index_t;
 
 /** @brief Create a new empty HNSW index. */
@@ -102,6 +105,11 @@ CSILK_INTERNAL csilk_hnsw_index_t* _csilk_hnsw_load(const char* filepath);
  * @param filepath Path to snapshot file.
  * @return Mapped index instance, or NULL on error. */
 CSILK_INTERNAL csilk_hnsw_index_t* _csilk_hnsw_mmap_open(const char* filepath);
+
+/** @brief Release a read-only file mapping created for an mmap-opened HNSW
+ * index. @p map_handle is the platform mapping handle (POSIX: NULL; Windows:
+ * the CreateFileMapping HANDLE stored in csilk_hnsw_index_t.mmap_map). */
+CSILK_INTERNAL void _csilk_hnsw_unmap_readonly(void* base, size_t size, void* map_handle);
 
 enum { HNSW_MAX_LEVEL = 16 };
 #define HNSW_MAX_DIM 65536u
