@@ -150,13 +150,10 @@ csilk_test_kill(int pseudo_pid, int sig)
 }
 
 /* POSIX compatibility macros for Windows */
-typedef int pid_t;
+/* Note: pid_t is already provided by MSYS2/MinGW <sys/types.h> */
 #define WNOHANG 1
 #define WIFEXITED(status) (((status) & 0x7F) == 0)
 #define WEXITSTATUS(status) (((status) >> 8) & 0xFF)
-#define SIGTERM 15
-#define SIGKILL 9
-#define SIGINT 2
 
 /* Use csilk_test_* functions as replacements */
 #define fork() (errno = ENOSYS, -1) /* Force compile errors if used directly */

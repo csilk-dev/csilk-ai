@@ -9,6 +9,15 @@
  * @copyright MIT License
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_vector_milvus_qdrant_mock requires POSIX fork/exec/poll (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -270,3 +279,5 @@ main(void)
     printf("test_vector_milvus_qdrant_mock: ALL PASSED\n");
     return 0;
 }
+
+#endif /* !_WIN32 */
