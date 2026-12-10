@@ -1,3 +1,12 @@
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_workflow_monitor requires POSIX pthreads (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include "test_port.h"
 #include <assert.h>
 #include <csilk/core/sys_io.h>
@@ -70,3 +79,5 @@ main(void)
     test_workflow_monitoring();
     return 0;
 }
+
+#endif /* !_WIN32 */
