@@ -37,6 +37,7 @@ worker_cb(csilk_io_work_t* req)
     node_work_t* work = (node_work_t*)req->data;
     _wf_broadcast(work->ctx->wf, "node_start", work->node->id, NULL);
     work->output = work->node->handler(work->ctx, work->input, work->node->user_data);
+    atomic_fetch_sub(&work->ctx->wf->pending_workers, 1);
 }
 
 /**
@@ -124,8 +125,6 @@ after_worker_cb(csilk_io_work_t* req, int status)
     csilk_wf_ctx_t*  ctx = work->ctx;
     csilk_wf_node_t* node = work->node;
     csilk_data_t*    output = work->output;
-
-    atomic_fetch_sub(&ctx->wf->pending_workers, 1);
 
     if (work->timer_initialized && !work->is_timed_out) {
         csilk_io_timer_stop(&work->node_timer);
