@@ -13,6 +13,10 @@
 #include "csilk/protocols/mcp.h"
 #include "csilk/core/sync.h"
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <windows.h>
+#endif
+
 /* Standard MCP Error Codes */
 #define CSILK_MCP_PARSE_ERROR -32700
 #define CSILK_MCP_INVALID_REQUEST -32600
@@ -82,6 +86,13 @@ struct csilk_mcp_client_s {
     int           is_ws;
     int           pipe_fd[2]; /* [0]: read (from child stdout), [1]: write (to child stdin) */
     int           child_pid;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* Windows stdio subprocess handles (POSIX uses pipe_fd/child_pid above). */
+    HANDLE        win_child;  /* process handle (NULL until spawned) */
+    HANDLE        win_stdin;  /* write handle -> child stdin */
+    HANDLE        win_stdout; /* read handle <- child stdout */
+    HANDLE        win_job;    /* job object that owns the child (kills on close) */
+#endif
     int           initialized;
     int64_t       next_id;
     char          sse_url[256];

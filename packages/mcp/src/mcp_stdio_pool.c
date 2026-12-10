@@ -153,8 +153,17 @@ _mcp_child_alive(const csilk_mcp_client_t* c)
 static bool
 _mcp_child_alive(const csilk_mcp_client_t* c)
 {
-    (void)c;
-    return false; /* no child processes on Windows */
+    if (!c) {
+        return false;
+    }
+    /* A NULL process handle means the child was never spawned (lazy
+     * startup): leave the decision to the spawn path, never declare a
+     * fresh client dead. */
+    if (!c->win_child) {
+        return true;
+    }
+    /* WAIT_TIMEOUT means the process is still running. */
+    return WaitForSingleObject(c->win_child, 0) == WAIT_TIMEOUT;
 }
 #endif
 
@@ -174,15 +183,22 @@ _mcp_child_alive(const csilk_mcp_client_t* c)
 static bool
 _mcp_pipe_eof(const csilk_mcp_client_t* c)
 {
-    if (!c || !c->is_stdio || c->pipe_fd[0] < 0) {
+    if (!c || !c->is_stdio) {
         return false;
     }
 #if !defined(_WIN32) || defined(__CYGWIN__)
+    if (c->pipe_fd[0] < 0) {
+        return false;
+    }
     struct pollfd pfd = {.fd = c->pipe_fd[0], .events = POLLIN};
     int           rc = poll(&pfd, 1, 0);
     return rc > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
 #else
-    return false; /* no stdio pipes on Windows */
+    /* Child closed stdout only when the process has exited. */
+    if (!c->win_child) {
+        return false;
+    }
+    return WaitForSingleObject(c->win_child, 0) == WAIT_OBJECT_0;
 #endif
 }
 

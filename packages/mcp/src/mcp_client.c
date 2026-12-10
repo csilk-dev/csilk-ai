@@ -107,11 +107,115 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
     return 0;
 }
 #else
+/* ── Windows / UCRT: spawn the stdio server via CreateProcess + pipes ── */
 static int
 mcp_client_spawn_stdio(csilk_mcp_client_t* client)
 {
-    (void)client;
-    return -1; /* stdio subprocess spawning unsupported on Windows */
+    if (!client || !client->command) {
+        return -1;
+    }
+    if (client->win_child != NULL) {
+        return 0; /* already spawned */
+    }
+
+    /* Build "<command> arg1 arg2 ..." (args are argv[1..], mirroring the
+     * POSIX execvp(command, argv) call where argv[0] is the program name). */
+    size_t cmd_len = strlen(client->command);
+    int    have_args = (client->argv && client->argv[1]) != 0;
+    size_t arg_total = cmd_len + 1;
+    if (have_args) {
+        for (int i = 1; client->argv[i]; i++) {
+            arg_total += 1 + strlen(client->argv[i]);
+        }
+    }
+    char*  cmdline = (char*)malloc(arg_total + 1);
+    if (!cmdline) {
+        return -1;
+    }
+    size_t pos = 0;
+    memcpy(cmdline + pos, client->command, cmd_len);
+    pos += cmd_len;
+    if (have_args) {
+        for (int i = 1; client->argv[i]; i++) {
+            cmdline[pos++] = ' ';
+            size_t alen = strlen(client->argv[i]);
+            memcpy(cmdline + pos, client->argv[i], alen);
+            pos += alen;
+        }
+    }
+    cmdline[pos] = '\0';
+
+    int    wide_len = MultiByteToWideChar(CP_UTF8, 0, cmdline, (int)pos + 1, NULL, 0);
+    if (wide_len <= 0) {
+        free(cmdline);
+        return -1;
+    }
+    wchar_t* wcmd = (wchar_t*)malloc((size_t)wide_len * sizeof(wchar_t));
+    if (!wcmd) {
+        free(cmdline);
+        return -1;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, cmdline, (int)pos + 1, wcmd, wide_len);
+    free(cmdline);
+
+    /* Two inheritable pipes: stdin (parent writes in_w -> child reads in_r)
+     * and stdout (child writes out_w -> parent reads out_r). */
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) {
+        free(wcmd);
+        return -1;
+    }
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(in_r);
+        CloseHandle(in_w);
+        free(wcmd);
+        return -1;
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = out_w;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        free(wcmd);
+        CloseHandle(in_r);
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        return -1;
+    }
+    free(wcmd);
+    CloseHandle(pi.hThread);
+    CloseHandle(in_r); /* the child holds its own copy */
+    CloseHandle(out_w);
+
+    /* Job object that kills the child when the job handle is closed, so a
+     * leaked client cannot leave an orphaned server process behind. */
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_BASIC_LIMIT_INFORMATION bl;
+        ZeroMemory(&bl, sizeof(bl));
+        bl.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectBasicLimitInformation, &bl, sizeof(bl));
+        AssignProcessToJobObject(job, pi.hProcess);
+    }
+
+    client->win_child = pi.hProcess;
+    client->win_stdin = in_w;
+    client->win_stdout = out_r;
+    client->win_job = job;
+    client->child_pid = (int)GetProcessId(pi.hProcess);
+    return 0;
 }
 #endif
 
@@ -123,12 +227,81 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
     }
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
-    /* stdio MCP is unavailable on Windows; spawn() already returned -1, so
-     * this point is unreachable. The #if keeps the POSIX I/O body below from
-     * being compiled for Windows. */
-    (void)req_json;
-    (void)out_line;
-    return -1;
+    /* Windows stdio I/O over the handles created by mcp_client_spawn_stdio(). */
+    size_t rlen = strlen(req_json);
+    char*  line = malloc(rlen + 2);
+    if (!line) {
+        return -1;
+    }
+    memcpy(line, req_json, rlen);
+    line[rlen] = '\n';
+    line[rlen + 1] = '\0';
+
+    /* Write the request line, handling partial writes. */
+    DWORD to_write = (DWORD)(rlen + 1);
+    while (to_write > 0) {
+        DWORD written = 0;
+        if (!WriteFile(client->win_stdin, line + ((rlen + 1) - to_write), to_write, &written, NULL) ||
+            written == 0) {
+            free(line);
+            return -1;
+        }
+        to_write -= written;
+    }
+    free(line);
+
+    /* Read the response one byte at a time until '\n' or EOF, bounded by a
+     * 5000ms deadline. The pipe read handle is waitable: it is signalled when
+     * data is available OR the child has closed stdout, so a short poll keeps
+     * us responsive without blocking past the deadline. */
+    size_t    cap = 4096;
+    size_t    len = 0;
+    char*     buf = malloc(cap);
+    if (!buf) {
+        return -1;
+    }
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    for (;;) {
+        char  ch = 0;
+        DWORD n = 0;
+        if (WaitForSingleObject(client->win_stdout, 0) == WAIT_OBJECT_0) {
+            if (!ReadFile(client->win_stdout, &ch, 1, &n, NULL) || n == 0) {
+                break; /* child closed stdout (EOF) or I/O error */
+            }
+            if (ch == '\n') {
+                break;
+            }
+            if (len + 2 >= cap) {
+                if (cap > (size_t)(16 * 1024 * 1024)) {
+                    free(buf);
+                    return -1;
+                }
+                cap *= 2;
+                char* nb = realloc(buf, cap);
+                if (!nb) {
+                    free(buf);
+                    return -1;
+                }
+                buf = nb;
+            }
+            buf[len++] = ch;
+        }
+        if (GetTickCount64() > deadline) {
+            free(buf);
+            return -1;
+        }
+        if (client->win_child && WaitForSingleObject(client->win_child, 0) == WAIT_OBJECT_0) {
+            break; /* child exited: stdout is at EOF */
+        }
+        Sleep(10);
+    }
+    buf[len] = '\0';
+    if (len == 0) {
+        free(buf);
+        return -1;
+    }
+    *out_line = buf;
+    return 0;
 #else
 
     size_t rlen = strlen(req_json);
@@ -547,7 +720,28 @@ csilk_mcp_client_free(csilk_mcp_client_t* client)
         client->child_pid = 0;
     }
 #else
-    /* No child process is ever spawned on Windows; nothing to reap. */
+    /* Reap the Windows stdio child and release its pipe/job handles.
+     * Terminate the process if it is still running, then close the handles.
+     * Closing the job handle (KILL_ON_JOB_CLOSE) guarantees no orphan. */
+    if (client->win_stdin) {
+        CloseHandle(client->win_stdin);
+        client->win_stdin = NULL;
+    }
+    if (client->win_stdout) {
+        CloseHandle(client->win_stdout);
+        client->win_stdout = NULL;
+    }
+    if (client->win_child) {
+        if (WaitForSingleObject(client->win_child, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(client->win_child, 0);
+        }
+        CloseHandle(client->win_child);
+        client->win_child = NULL;
+    }
+    if (client->win_job) {
+        CloseHandle(client->win_job); /* kills any still-attached child */
+        client->win_job = NULL;
+    }
     client->child_pid = 0;
 #endif
 
