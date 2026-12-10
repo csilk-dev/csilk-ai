@@ -16,6 +16,15 @@
  * is invisible to the parent.
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_mcp_sse_ext requires POSIX sockets/pthreads (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -418,3 +427,5 @@ main(void)
     printf("test_mcp_sse_ext: ALL PASSED\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

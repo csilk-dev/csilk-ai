@@ -1,4 +1,9 @@
 #pragma once
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+/* test_http_loopback.h requires POSIX sockets/threads; stubbed on Windows */
+#else
+
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -126,3 +131,5 @@ csilk_test_http_request(int         port,
     close(sock);
     return (int)total;
 }
+
+#endif /* !_WIN32 */

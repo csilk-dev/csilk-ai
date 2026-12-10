@@ -1,3 +1,15 @@
+/* This test uses fork()/dup2() to test the stdio transport with a child process.
+ * Porting to Windows requires CreateProcessW + pipe redirection, which is complex.
+ * Skip on Windows for now. */
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_mcp_stdio requires POSIX fork/dup2 (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -170,3 +182,5 @@ main(void)
     printf("All test_mcp_stdio tests passed!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

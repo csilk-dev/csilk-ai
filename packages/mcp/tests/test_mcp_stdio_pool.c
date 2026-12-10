@@ -1,3 +1,12 @@
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_mcp_stdio_pool requires POSIX fork/exec (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>
@@ -271,3 +280,5 @@ main(void)
     printf("All test_mcp_stdio_pool tests passed!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

@@ -8,7 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#include "test_port.h"
 
 #include "csilk/messaging/raft.h"
 #include "raft_internal.h"
@@ -197,7 +198,7 @@ test_snapshot_disk_compaction_and_recovery(void)
 {
     printf("Testing snapshot disk persistence, WAL compaction, and recovery...\n");
     char  dir_tmpl[] = "/tmp/csilk_raft_snap_XXXXXX";
-    char* wal_dir = mkdtemp(dir_tmpl);
+    char* wal_dir = csilk_test_mkdtemp(dir_tmpl);
     assert(wal_dir != NULL);
 
     csilk_raft_config_t cfg;

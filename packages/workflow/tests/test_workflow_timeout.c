@@ -1,8 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
 #include "csilk/workflow/workflow.h"
@@ -21,7 +18,7 @@ slow_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
     (void)input;
     (void)user_data;
     printf("[SlowNode] Starting (should timeout)...\n");
-    usleep(200000); // 200ms
+    csilk_test_usleep(200000); // 200ms
     g_node1_ran = 1;
     printf("[SlowNode] Finished (too late!)\n");
     return nullptr;

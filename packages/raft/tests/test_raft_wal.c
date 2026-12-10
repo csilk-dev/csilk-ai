@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "test_port.h"
+
 #include "csilk/messaging/raft.h"
 #include "csilk/messaging/raft_wal.h"
 #include "raft_internal.h"
@@ -45,7 +47,7 @@ static void
 test_raft_wal_persistence_and_recovery(void)
 {
     char  dir_tmpl[] = "/tmp/csilk_raft_wal_XXXXXX";
-    char* wal_dir = mkdtemp(dir_tmpl);
+    char* wal_dir = csilk_test_mkdtemp(dir_tmpl);
     assert(wal_dir != NULL);
 
     csilk_raft_config_t cfg;
@@ -102,7 +104,7 @@ static void
 test_raft_wal_sync_policies(void)
 {
     char  dir_tmpl[] = "/tmp/csilk_raft_batch_XXXXXX";
-    char* wal_dir = mkdtemp(dir_tmpl);
+    char* wal_dir = csilk_test_mkdtemp(dir_tmpl);
     assert(wal_dir != NULL);
 
     /* BATCH policy */
@@ -156,7 +158,7 @@ static void
 test_raft_wal_corruption_variants(void)
 {
     char  dir_tmpl[] = "/tmp/csilk_raft_corrupt_XXXXXX";
-    char* wal_dir = mkdtemp(dir_tmpl);
+    char* wal_dir = csilk_test_mkdtemp(dir_tmpl);
     assert(wal_dir != NULL);
 
     csilk_raft_config_t cfg;
@@ -228,7 +230,7 @@ test_raft_wal_truncate_preserves_entries_on_io_failure(void)
     }
 
     char  dir_tmpl[] = "/tmp/csilk_raft_wal_ro_XXXXXX";
-    char* wal_dir = mkdtemp(dir_tmpl);
+    char* wal_dir = csilk_test_mkdtemp(dir_tmpl);
     assert(wal_dir != NULL);
 
     csilk_raft_config_t cfg;

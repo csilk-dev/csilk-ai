@@ -7,6 +7,14 @@
  * @copyright MIT License
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void) {
+    printf("SKIP: test_ai_anthropic requires POSIX fork/exec (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -420,3 +428,5 @@ main(void)
     printf("All test_ai_anthropic tests passed!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

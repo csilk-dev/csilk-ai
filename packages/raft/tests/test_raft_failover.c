@@ -2,7 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#include "test_port.h"
 
 #include "csilk/messaging/raft.h"
 
@@ -35,7 +36,7 @@ wait_for_single_leader(csilk_raft_node_t* nodes[], int count, int skip_idx)
         if (leaders == 1) {
             return found;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     return -1;
 }
@@ -58,7 +59,7 @@ replicate_wait_resilient(csilk_raft_node_t* node, const char* payload, int timeo
                 node, (const uint8_t*)payload, strlen(payload), timeout_ms, out_idx) == 0) {
             return 0;
         }
-        usleep(100000);
+        csilk_test_usleep(100000);
     }
     return -1;
 }
@@ -69,7 +70,7 @@ test_raft_cluster_failover_scenario(void)
     char dirs[3][64];
     for (int i = 0; i < 3; i++) {
         snprintf(dirs[i], sizeof(dirs[i]), "/tmp/csilk_raft_fo_%d_XXXXXX", i + 1);
-        assert(mkdtemp(dirs[i]) != NULL);
+        assert(csilk_test_mkdtemp(dirs[i]) != NULL);
     }
 
     csilk_raft_config_t cfgs[3];
@@ -165,7 +166,7 @@ test_raft_cluster_failover_scenario(void)
         if (csilk_raft_get_commit_index(nodes[leader_idx]) == 6) {
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     assert(csilk_raft_get_commit_index(nodes[leader_idx]) == 6);
 

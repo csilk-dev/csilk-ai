@@ -1,9 +1,10 @@
+#include "test_port.h"
+
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "csilk/core/json/json.h"
 #include "csilk/drivers/ai.h"
@@ -78,7 +79,7 @@ test_trace_streaming_and_first_token(void)
     assert(t->first_token_ms == 0);
 
     /* Sleep 10ms so monotonic clock advances */
-    usleep(10000);
+    csilk_test_usleep(10000);
 
     /* Chunk 1 triggers first token timing */
     csilk_ai_trace_append_output(t, "Hello ");
@@ -199,12 +200,12 @@ test_trace_finish_and_to_json(void)
     csilk_ai_trace_t* t = csilk_ai_trace_new(42, 100);
     csilk_ai_trace_set_provider(t, "openai", "gpt-4o");
 
-    usleep(5000);
+    csilk_test_usleep(5000);
     csilk_ai_trace_append_output(t, "Hello, world!");
     csilk_ai_trace_calculate_tokens_and_cost(t, 100, 50);
     csilk_ai_trace_add_tool_span(t, "eval_formula", 15, 64, 1);
 
-    usleep(5000);
+    csilk_test_usleep(5000);
     csilk_ai_trace_finish(t, "ok", NULL);
 
     assert(t->latency_ms >= 0);

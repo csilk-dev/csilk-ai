@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "test_port.h"
 
 #include "csilk/drivers/vector.h"
 
@@ -474,9 +474,9 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
     /* 1. Empty index (node_count == 0) & dot-product (metric == 2) save/load/mmap */
     {
         char empty_path[] = "/tmp/csilk_hnsw_empty_XXXXXX";
-        int  fd = mkstemp(empty_path);
+        int  fd = csilk_test_mkstemp(empty_path);
         assert(fd >= 0);
-        close(fd);
+        csilk_test_close(fd);
 
         csilk_hnsw_index_t* empty_idx = _csilk_hnsw_index_new(4, 2);
         assert(empty_idx != nullptr);
@@ -490,15 +490,15 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
         csilk_hnsw_index_t* mmap_empty = _csilk_hnsw_mmap_open(empty_path);
         assert(mmap_empty != nullptr);
         _csilk_hnsw_index_free(mmap_empty);
-        unlink(empty_path);
+        csilk_test_unlink(empty_path);
     }
 
     /* 2. Dot-product non-empty index save/load/mmap/search */
     {
         char dot_path[] = "/tmp/csilk_hnsw_dot_XXXXXX";
-        int  fd = mkstemp(dot_path);
+        int  fd = csilk_test_mkstemp(dot_path);
         assert(fd >= 0);
-        close(fd);
+        csilk_test_close(fd);
 
         csilk_hnsw_index_t* dot_idx = _csilk_hnsw_index_new(5, 2);
         assert(dot_idx != nullptr);
@@ -520,12 +520,12 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
         free(ids);
         free(scores);
         _csilk_hnsw_index_free(mmap_dot);
-        unlink(dot_path);
+        csilk_test_unlink(dot_path);
     }
 
     /* 3. Valid Version 1 legacy binary snapshot load + search */
     char v1_path[] = "/tmp/csilk_hnsw_v1_XXXXXX";
-    int  v1_fd = mkstemp(v1_path);
+    int  v1_fd = csilk_test_mkstemp(v1_path);
     assert(v1_fd >= 0);
     FILE* fp = fdopen(v1_fd, "wb");
     assert(fp != nullptr);
@@ -585,12 +585,12 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
     free(v1_ids);
     free(v1_scores);
     _csilk_hnsw_index_free(v1_idx);
-    unlink(v1_path);
+    csilk_test_unlink(v1_path);
 
     /* 4. Reject unknown version, bad magic, and corrupt V1 headers */
     {
         char bad_path[] = "/tmp/csilk_hnsw_badfmt_XXXXXX";
-        int  bfd = mkstemp(bad_path);
+        int  bfd = csilk_test_mkstemp(bad_path);
         assert(bfd >= 0);
         FILE* bfp = fdopen(bfd, "wb");
         assert(bfp != nullptr);
@@ -625,7 +625,7 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
         fwrite(&node_count, sizeof(node_count), 1, bfp);
         fclose(bfp);
         assert(_csilk_hnsw_load(bad_path) == nullptr);
-        unlink(bad_path);
+        csilk_test_unlink(bad_path);
     }
 
     printf("test_hnsw_load_v1_legacy_and_error_paths passed\n");

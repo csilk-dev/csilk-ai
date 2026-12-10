@@ -4,6 +4,15 @@
  * @copyright MIT License
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_mcp_server_core requires POSIX fork/exec (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -371,3 +380,5 @@ main(void)
     printf("All test_mcp_server_core tests passed successfully!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

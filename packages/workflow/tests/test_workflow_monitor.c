@@ -1,8 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
 #include "csilk/core/json/json.h"
@@ -18,7 +15,7 @@ dummy_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
     (void)ctx;
     (void)input;
     (void)user_data;
-    usleep(10000);
+    csilk_test_usleep(10000);
     return nullptr;
 }
 

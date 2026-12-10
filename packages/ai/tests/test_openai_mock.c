@@ -7,6 +7,14 @@
  * @copyright MIT License
  */
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void) {
+    printf("SKIP: test_openai_mock requires POSIX fork/exec (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -682,3 +690,5 @@ main(void)
     printf("All test_openai_mock tests passed successfully!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

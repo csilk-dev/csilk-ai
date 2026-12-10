@@ -1,8 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
 #include "csilk/workflow/workflow.h"
@@ -19,7 +16,7 @@ slow_tool(const char* args_json, void* user_data)
     (void)args_json;
     (void)user_data;
     printf("[SlowTool] Running...\n");
-    usleep(100000); // 100ms
+    csilk_test_usleep(100000); // 100ms
     __atomic_fetch_add(&g_tool_calls, 1, __ATOMIC_RELAXED);
     return strdup("{\"status\": \"ok\"}");
 }

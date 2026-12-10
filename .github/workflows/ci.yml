@@ -156,6 +156,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libyaml
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-nghttp2
+            mingw-w64-ucrt-x86_64-python
 
       - name: Checkout csilk
         uses: actions/checkout@v5
@@ -176,22 +177,19 @@ jobs:
           cmake --build _csilk_build -j
           cmake --install _csilk_build --prefix /tmp/csilk-prefix
 
-      - name: Build packages (static + shared, no tests)
-        # The stdio-subprocess MCP backend is now implemented for Windows
-        # (CreateProcessW + inheritable pipes + a KILL_ON_JOB_CLOSE job object,
-        # in mcp_client.c / mcp_stdio_pool.c), so the library compiles with
-        # real stdio support. The ctest suite is still POSIX-only (its harness
-        # uses fork(2)/sys/wait.h and a python mock server), so we build every
-        # package to prove the cross-platform code compiles but skip ctest;
-        # the full test suite runs on macOS / Linux.
+      - name: Build & test packages (static + shared)
+        # The test suite uses a cross-platform test_port.h shim that maps POSIX
+        # APIs to Win32 equivalents. The Python mock server supports both fd-based
+        # (POSIX) and TCP-based (Windows) synchronization protocols.
         run: |
           for pkg in vector raft ai workflow mcp; do
             cmake -B build-$pkg -S packages/$pkg -G Ninja \
               -DCMAKE_C_COMPILER=clang \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_PREFIX_PATH=/tmp/csilk-prefix \
-              -DCSILK_BUILD_TESTS=OFF \
+              -DCSILK_BUILD_TESTS=ON \
               -DCSILK_BUILD_SHARED=ON
             cmake --build build-$pkg -j
+            ctest --test-dir build-$pkg --output-on-failure --timeout 90
             cmake --install build-$pkg --prefix /tmp/csilk-prefix
           done

@@ -1,8 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #include "csilk/workflow/dsl.h"
 #include "csilk/messaging/raft.h"
@@ -61,7 +58,7 @@ static void
 test_wf_cluster_kill_restart_wal_and_snapshot_recovery(void)
 {
     char wal_dir[] = "/tmp/csilk_wf_sm_XXXXXX";
-    assert(mkdtemp(wal_dir) != NULL);
+    assert(csilk_test_mkdtemp(wal_dir) != NULL);
 
     csilk_raft_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -148,7 +145,7 @@ wait_for_stable_leader(csilk_raft_node_t* nodes[3], int skip_idx)
                 return found;
             }
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     return -1;
 }
@@ -177,7 +174,7 @@ test_wf_cluster_three_node_failover_replication(void)
     char dirs[3][64];
     for (int i = 0; i < 3; i++) {
         snprintf(dirs[i], sizeof(dirs[i]), "/tmp/csilk_wf_ha_%d_XXXXXX", i + 1);
-        assert(mkdtemp(dirs[i]) != NULL);
+        assert(csilk_test_mkdtemp(dirs[i]) != NULL);
     }
 
     csilk_wf_manager_t* mgrs[3] = {NULL, NULL, NULL};
@@ -236,7 +233,7 @@ test_wf_cluster_three_node_failover_replication(void)
         if (all_applied) {
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     for (int i = 0; i < 3; i++) {
         uint8_t cmd_type = 0;
@@ -265,7 +262,7 @@ test_wf_cluster_three_node_failover_replication(void)
         if (all_applied) {
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     for (int i = 0; i < 3; i++) {
         if (!nodes[i]) {
@@ -291,7 +288,7 @@ test_wf_cluster_snapshot_replay_idempotency(void)
     printf("Testing snapshot recovery + command replay idempotency...\n");
 
     char wal_dir[] = "/tmp/csilk_wf_snap_idem_XXXXXX";
-    assert(mkdtemp(wal_dir) != NULL);
+    assert(csilk_test_mkdtemp(wal_dir) != NULL);
 
     csilk_raft_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));

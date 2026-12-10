@@ -1,3 +1,11 @@
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void) {
+    printf("SKIP: test_ai_skill requires POSIX features (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -731,3 +739,5 @@ main(void)
     printf("test_ai_skill: ALL PASSED\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

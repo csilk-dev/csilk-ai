@@ -1,9 +1,9 @@
 #include <assert.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "test_port.h"
 #include "csilk/csilk.h"
 #include "csilk/drivers/ai.h"
 #include "test_http_loopback.h"

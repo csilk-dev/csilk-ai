@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "test_port.h"
 
 #include "csilk/drivers/vector.h"
 
@@ -117,7 +117,7 @@ test_vector_db_embedded_cfg(void)
     assert(dbmm != nullptr);
     assert(csilk_vector_db_set_ef_search(dbmm, 32) == -1);
     csilk_vector_db_free(dbmm);
-    unlink(snap);
+    csilk_test_unlink(snap);
 
     printf("test_vector_db_embedded_cfg passed\n");
 }

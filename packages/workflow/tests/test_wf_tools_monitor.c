@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "test_port.h"
 #include "csilk/workflow/workflow.h"
 #include "csilk/csilk.h"
 #include "workflow_internal.h" /* _wf_broadcast (CSILK_INTERNAL) */

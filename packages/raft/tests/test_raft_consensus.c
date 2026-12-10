@@ -2,7 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#include "test_port.h"
 
 #include "csilk/messaging/raft.h"
 #include "raft_internal.h"
@@ -105,7 +106,7 @@ test_raft_three_node_election_and_replication(void)
             leader_idx = found;
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     assert(leader_idx >= 0);
 
@@ -129,7 +130,7 @@ test_raft_three_node_election_and_replication(void)
         if (synced == 3) {
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
 
     for (int i = 0; i < 3; i++) {
@@ -224,14 +225,14 @@ test_raft_relisten_with_running_transport(void)
     assert(p1 > 0);
 
     assert(csilk_raft_node_start(node) == 0);
-    usleep(20000);
+    csilk_test_usleep(20000);
 
     /* Rebind while transport_thread is actively running; must join transport
      * before closing/replacing listen_fd without EBADF or data race. */
     assert(csilk_raft_node_listen(node, "127.0.0.1:0") == 0);
     uint16_t p2 = csilk_raft_node_get_port(node);
     assert(p2 > 0);
-    usleep(20000);
+    csilk_test_usleep(20000);
 
     assert(csilk_raft_node_stop(node) == 0);
     csilk_raft_node_free(node);

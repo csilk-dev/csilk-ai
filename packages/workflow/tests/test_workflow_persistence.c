@@ -1,9 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
 #include "csilk/workflow/workflow.h"
@@ -64,7 +60,7 @@ test_workflow_persistence()
     // Give it a bit more time to ensure after_worker_cb (which logs FINISH)
     // has a chance to run on the main loop.
     csilk_io_run(csilk_io_default_loop(), CSILK_IO_RUN_NOWAIT);
-    usleep(50000);
+    csilk_test_usleep(50000);
 
     printf("[Test] Interrupted. A_ran=%d, B_ran=%d\n", (int)g_step_a_ran, (int)g_step_b_ran);
 

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "test_port.h"
 #include "csilk/app/app.h"
 #include "csilk/core/plugin_spi.h"
 #include "csilk/workflow/dsl.h"

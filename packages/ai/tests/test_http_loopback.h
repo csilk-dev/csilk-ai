@@ -3,6 +3,10 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "test_port.h"
+
+#if !defined(_WIN32)
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -126,3 +130,46 @@ csilk_test_http_request(int         port,
     close(sock);
     return (int)total;
 }
+
+#else /* _WIN32 */
+
+/* Stub: HTTP loopback tests are not yet ported to Windows. */
+
+typedef struct {
+    void* app;
+    int   port;
+} csilk_loopback_srv_t;
+
+static inline int
+csilk_test_pick_port(void)
+{
+    fprintf(stderr, "SKIP: test_http_loopback requires POSIX sockets (not ported to Windows)\n");
+    return -1;
+}
+
+static inline void*
+_csilk_test_srv_thread(void* arg)
+{
+    (void)arg;
+    return NULL;
+}
+
+static inline int
+csilk_test_http_request(int         port,
+                        const char* method,
+                        const char* path,
+                        const char* body,
+                        char*       resp_buf,
+                        size_t      resp_cap)
+{
+    (void)port;
+    (void)method;
+    (void)path;
+    (void)body;
+    (void)resp_buf;
+    (void)resp_cap;
+    fprintf(stderr, "SKIP: test_http_loopback requires POSIX sockets (not ported to Windows)\n");
+    return -1;
+}
+
+#endif /* !_WIN32 */

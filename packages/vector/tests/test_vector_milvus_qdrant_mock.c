@@ -21,6 +21,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "test_port.h" /* TODO: needs Windows adaptation — uses fork/exec/pipe/poll/access */
+
 #include "csilk/csilk.h"
 #include "csilk/core/sys_io.h"
 #include "csilk/drivers/vector.h"

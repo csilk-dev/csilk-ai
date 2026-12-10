@@ -2,7 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#include "test_port.h"
 
 #include "csilk/messaging/raft.h"
 #include "raft_internal.h"
@@ -185,7 +186,7 @@ test_dynamic_cluster_add_and_remove(void)
         if (leader_idx >= 0) {
             break;
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
     }
     assert(leader_idx >= 0);
     csilk_raft_node_t* leader = nodes[leader_idx];
@@ -219,7 +220,7 @@ test_dynamic_cluster_add_and_remove(void)
         if (!current_leader) {
             /* No leader yet: wait a short beat for election to converge. */
             for (int w = 0; w < 50; w++) {
-                usleep(10000);
+                csilk_test_usleep(10000);
                 for (int i = 0; i < 3; i++) {
                     if (csilk_raft_get_role(nodes[i]) == CSILK_RAFT_ROLE_LEADER) {
                         current_leader = nodes[i];
@@ -238,7 +239,7 @@ test_dynamic_cluster_add_and_remove(void)
          * attempt must wait for leadership to stabilise again before it can
          * restart the transition cleanly. */
         if (add_rc != 0) {
-            usleep(20000);
+            csilk_test_usleep(20000);
         }
     }
     assert(add_rc == 0);
@@ -289,7 +290,7 @@ test_dynamic_cluster_add_and_remove(void)
         }
         if (!current_leader) {
             for (int w = 0; w < 50; w++) {
-                usleep(10000);
+                csilk_test_usleep(10000);
                 for (int i = 0; i < 4; i++) {
                     if (csilk_raft_get_role(nodes[i]) == CSILK_RAFT_ROLE_LEADER) {
                         current_leader = nodes[i];
@@ -305,7 +306,7 @@ test_dynamic_cluster_add_and_remove(void)
             rm_rc = csilk_raft_change_membership_wait(current_leader, "4", NULL, 0, 3000);
         }
         if (rm_rc != 0) {
-            usleep(20000);
+            csilk_test_usleep(20000);
         }
     }
     assert(rm_rc == 0);

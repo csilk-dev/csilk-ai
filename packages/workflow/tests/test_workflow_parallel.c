@@ -1,8 +1,5 @@
+#include "test_port.h"
 #include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
 #include "csilk/workflow/workflow.h"
@@ -27,7 +24,7 @@ n2a_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
     (void)input;
     (void)user_data;
     printf("N2a: sleeping...\n");
-    usleep(100000); // 100ms
+    csilk_test_usleep(100000); // 100ms
     g_n2a_done = 1;
     printf("N2a: done\n");
     return nullptr;

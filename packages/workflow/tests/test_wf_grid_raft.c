@@ -4,13 +4,10 @@
  * @copyright MIT License
  */
 
+#include "test_port.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #include "csilk/workflow/grid.h"
 #include "csilk/csilk.h"
@@ -26,7 +23,7 @@ wait_for_leader(csilk_raft_node_t** nodes, size_t count, int max_ms)
                 return (int)i;
             }
         }
-        usleep(15000);
+        csilk_test_usleep(15000);
         elapsed += 15;
     }
     return -1;
@@ -131,7 +128,7 @@ main(void)
     assert(rc == 0);
 
     /* Wait briefly for topology callbacks to propagate */
-    usleep(50000);
+    csilk_test_usleep(50000);
 
     /* 6. Verify survivor Grid nodes automatically pruned the departed peer */
     int survivor_idx =

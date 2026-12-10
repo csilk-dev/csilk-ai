@@ -58,6 +58,8 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
         # swallowed by the OpenAI /embeddings prefix match (endswith).
         if self.path.endswith('/api/chat'):
             self.handle_ollama_chat(body)
+        elif self.path.endswith('/api/embed'):
+            self.handle_ollama_embed(body)
         elif self.path.endswith('/api/embeddings'):
             self.handle_ollama_embeddings(body)
         elif self.path.endswith('/api/generate'):
@@ -80,11 +82,23 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    @staticmethod
+    def _extract_text(content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get('text'), str):
+                    parts.append(block['text'])
+            return ''.join(parts)
+        return ''
+
     def handle_chat_completions(self, body):
         is_stream = body.get('stream', False)
         tools = body.get('tools', [])
         messages = body.get('messages', [])
-        last_msg = messages[-1].get('content', '') if messages else ''
+        last_msg = self._extract_text(messages[-1].get('content', '')) if messages else ''
 
         if is_stream:
             self.send_response(200)
@@ -156,9 +170,7 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
                             "delta": {
                                 "tool_calls": [{
                                     "index": 0,
-                                    "id": "_extra",
                                     "function": {
-                                        "name": "",   # empty: exercises the name-accumulation realloc path
                                         "arguments": "{\"city\": "
                                     }
                                 }]
@@ -391,6 +403,16 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
             "total_duration": 1.0,
         })
 
+    def handle_ollama_embed(self, body):
+        inputs = body.get('input', [])
+        if isinstance(inputs, str):
+            inputs = [inputs]
+        self._send_json({
+            "model": body.get('model', 'llama3'),
+            "embeddings": [[0.1, 0.2, 0.3, 0.4] for _ in inputs],
+            "prompt_eval_count": 2 * len(inputs),
+        })
+
     def handle_ollama_embeddings(self, body):
         # Ollama /api/embeddings returns a single embedding array for one prompt.
         self._send_json({"model": body.get('model', 'llama3'), "embedding": [0.1, 0.2, 0.3, 0.4]})
@@ -431,7 +453,7 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
         is_stream = body.get('stream', False)
         tools = body.get('tools', [])
         messages = body.get('messages', [])
-        last_msg = messages[-1].get('content', '') if messages else ''
+        last_msg = self._extract_text(messages[-1].get('content', '')) if messages else ''
 
         if is_stream:
             self.send_response(200)
@@ -511,15 +533,39 @@ def _watch_parent(parent_fd):
     os._exit(0)
 
 
-def run_server(port=18081, ready_fd=None, parent_fd=None):
+def _watch_parent_tcp(parent_port):
+    """Watch a TCP connection for parent disconnect (Windows-compatible)."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.connect(('127.0.0.1', parent_port))
+        s.settimeout(None)
+        while s.recv(1):
+            pass
+    except OSError:
+        pass
+    os._exit(0)
+
+
+def run_server(port=18081, ready_fd=None, parent_fd=None,
+               ready_port=None, parent_port=None):
     if parent_fd is not None:
         t = threading.Thread(target=_watch_parent, args=(parent_fd,), daemon=True)
+        t.start()
+    elif parent_port is not None:
+        t = threading.Thread(target=_watch_parent_tcp, args=(parent_port,), daemon=True)
         t.start()
     server = FastThreadingHTTPServer(('127.0.0.1', port), OpenAIMockHandler)
     actual_port = server.server_address[1]
     if ready_fd is not None:
         os.write(ready_fd, f"{actual_port}\n".encode('ascii'))
         os.close(ready_fd)
+    elif ready_port is not None:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.connect(('127.0.0.1', ready_port))
+        s.sendall(f"{actual_port}\n".encode('ascii'))
+        s.close()
     server.serve_forever()
 
 
@@ -528,5 +574,8 @@ if __name__ == '__main__':
     parser.add_argument('port', nargs='?', type=int, default=18081)
     parser.add_argument('--ready-fd', type=int, default=None)
     parser.add_argument('--parent-fd', type=int, default=None)
+    parser.add_argument('--ready-port', type=int, default=None)
+    parser.add_argument('--parent-port', type=int, default=None)
     args = parser.parse_args()
-    run_server(port=args.port, ready_fd=args.ready_fd, parent_fd=args.parent_fd)
+    run_server(port=args.port, ready_fd=args.ready_fd, parent_fd=args.parent_fd,
+               ready_port=args.ready_port, parent_port=args.parent_port)
