@@ -51,6 +51,10 @@
 #endif
 #endif
 
+#if defined(__APPLE__)
+#include <sandbox.h>
+#endif
+
 /* --- Local execution (L3 script, bounded process) --- */
 
 #define SKILL_EXEC_DEFAULT_TIMEOUT_MS 30000
@@ -362,6 +366,30 @@ _csilk_skill_apply_sandbox(int flags)
     return 0;
 }
 #undef _CSILK_DENY_SYSCALL
+#elif defined(__APPLE__)
+/*
+ * macOS Seatbelt enforcement.  macOS has no seccomp or PID namespaces, so
+ * the closest unprivileged primitive is sandbox_init(): apply a profile that
+ * denies network I/O, which makes socket()/connect() fail with EPERM for the
+ * exec'ed skill.  The NET / SECCOMP / FULL flags all map to the same network
+ * deny here (SECCOMP's syscall-filtering and PID's namespace isolation have
+ * no macOS equivalent).  The sandbox is installed in the child, before
+ * execve, and is inherited across exec.
+ */
+static inline int
+_csilk_skill_apply_sandbox(int flags)
+{
+    if (!flags) {
+        return 0;
+    }
+    const char* profile =
+        "(version 1)\n(deny network-outbound)\n(deny network-inbound)\n";
+    char errbuf[256] = {0};
+    if (sandbox_init(profile, 0, errbuf, sizeof(errbuf)) != 0) {
+        return -1; /* fail closed: do not run an unsandboxed skill */
+    }
+    return 0;
+}
 #else
 static inline int
 _csilk_skill_apply_sandbox(int flags)
