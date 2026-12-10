@@ -384,8 +384,14 @@ _csilk_skill_apply_sandbox(int flags)
     }
     const char* profile =
         "(version 1)\n(deny network-outbound)\n(deny network-inbound)\n";
-    char errbuf[256] = {0};
-    if (sandbox_init(profile, 0, errbuf, sizeof(errbuf)) != 0) {
+    /* sandbox_init() takes a char** out-parameter: on failure it allocates
+     * *errorbuf, which must be released with sandbox_free_error().  On
+     * success *errorbuf is always NULL. */
+    char* errbuf = NULL;
+    if (sandbox_init(profile, 0, &errbuf) != 0) {
+        if (errbuf) {
+            sandbox_free_error(errbuf);
+        }
         return -1; /* fail closed: do not run an unsandboxed skill */
     }
     return 0;
