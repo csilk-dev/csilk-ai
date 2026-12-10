@@ -92,6 +92,46 @@ jobs:
           ASAN_OPTIONS="detect_leaks=1" \
           bash ./scripts/build_all.sh /tmp/csilk-prefix
 
+  build-and-test-tsan:
+    name: Sanitizers TSan (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang pkg-config git ca-certificates \
+            libuv1-dev libnghttp2-dev libssl-dev \
+            zlib1g-dev libyaml-dev libcurl4-openssl-dev
+
+      - name: Checkout csilk
+        uses: actions/checkout@v5
+        with:
+          repository: csilk-dev/csilk
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          path: _csilk
+
+      - name: Build & install csilk prefix
+        run: |
+          cmake -B _csilk_build -S _csilk \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCSILK_ENABLE_MQ=ON \
+            -DCSILK_BUILD_SHARED=ON \
+            -DCSILK_BUILD_TESTS=OFF \
+            -DCSILK_BUILD_EXAMPLES=OFF
+          cmake --build _csilk_build -j$(nproc)
+          cmake --install _csilk_build --prefix /tmp/csilk-prefix
+
+      - name: Build & test packages with TSan
+        run: |
+          CC=clang \
+          CFLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+          TSAN_OPTIONS="history_size=2" \
+          bash ./scripts/build_all.sh /tmp/csilk-prefix
+
   build-and-test-macos:
     name: Build & Test (macOS, ${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
     runs-on: macos-15

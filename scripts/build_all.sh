@@ -5,7 +5,7 @@ set -euo pipefail
 # against an installed csilk prefix.
 #
 # Usage:
-#   ./scripts/build_all.sh [--shared] [--tidy] [--fuzzers] [--fuzz-time N] [PREFIX]
+#   ./scripts/build_all.sh [--shared] [--tidy] [--fuzzers] [--fuzz-time N] [--benchmarks] [PREFIX]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -14,6 +14,7 @@ BUILD_SHARED="OFF"
 TIDY=0
 FUZZERS=0
 FUZZ_TIME=30
+BENCHMARKS=0
 PREFIX=""
 
 while [ $# -gt 0 ]; do
@@ -31,8 +32,11 @@ while [ $# -gt 0 ]; do
       shift
       FUZZ_TIME="${1:?--fuzz-time requires a value (seconds)}"
       ;;
+    --benchmarks)
+      BENCHMARKS=1
+      ;;
     -h|--help)
-      echo "Usage: $0 [--shared] [--tidy] [--fuzzers] [--fuzz-time N] [PREFIX]"
+      echo "Usage: $0 [--shared] [--tidy] [--fuzzers] [--fuzz-time N] [--benchmarks] [PREFIX]"
       exit 0
       ;;
     *)
@@ -63,6 +67,7 @@ for pkg in "${PACKAGES[@]}"; do
     -DCSILK_BUILD_SHARED="$BUILD_SHARED" \
     -DCSILK_BUILD_TESTS=ON \
     -DCSILK_BUILD_FUZZERS="$FUZZERS" \
+    -DCSILK_BUILD_BENCHMARKS="$BENCHMARKS" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
   cmake --build "$bld" -j"$NPROC"
   ctest --test-dir "$bld" --output-on-failure --timeout 90
@@ -90,6 +95,14 @@ for pkg in "${PACKAGES[@]}"; do
       "$bin" -max_total_time="$FUZZ_TIME" "$fuzz_corpus"
     done
     rm -rf "$fuzz_corpus"
+  fi
+
+  if [ "$BENCHMARKS" -eq 1 ]; then
+    mapfile -t bench_bins < <(find "$bld" -maxdepth 1 -type f -name 'bench_*' | sort)
+    for bin in "${bench_bins[@]}"; do
+      echo "==> Running $(basename "$bin")"
+      "$bin"
+    done
   fi
 
   cmake --install "$bld" --prefix "$PREFIX"

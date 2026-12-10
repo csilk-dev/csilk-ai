@@ -32,44 +32,60 @@
 #include "csilk/core/json/json.h"
 #include "csilk/core/log.h"
 #include "csilk/core/plugin_spi.h"
+#include "csilk/core/sync.h"
 #include "csilk/csilk.h"
 
 /* --- Global AI driver registry --- */
 static const csilk_ai_driver_t* g_drivers[MAX_DRIVERS];
 static size_t                   g_driver_count = 0;
 
+static csilk_mutex_t g_registry_mutex;
+static csilk_once_t  g_registry_once        = CSILK_ONCE_INIT;
+static csilk_once_t  g_default_drivers_once = CSILK_ONCE_INIT;
+
+static void
+registry_sync_init(void)
+{
+    csilk_mutex_init(&g_registry_mutex);
+}
+
+static void
+registry_ensure_init(void)
+{
+    csilk_once(&g_registry_once, registry_sync_init);
+}
+
 /* Forward declarations for default drivers */
 /* Registered via _csilk_ai_cmodel_init_drivers() in ai_internal.h */
 
 /** @brief Global registry of AI driver implementations.
  *  Populated once during the first csilk_ai_new() call via lazy init of
- *  the built-in drivers (OpenAI, Ollama). Not thread-safe for concurrent
- *  registration — all registration happens during the single-threaded
- *  startup phase. */
+ *  the built-in drivers (OpenAI, Ollama). Thread-safe: concurrent registration
+ *  and lookup are serialized by g_registry_mutex. */
 /** @brief Opaque AI engine handle wrapping a single driver backend.
  *  Each instance pairs a driver vtable with its private initialization
  *  state (API credentials, connection pool, etc.). Created via
- *  csilk_ai_new() and freed via csilk_ai_free(). Not thread-safe for
- *  concurrent use from multiple threads. */
+ *  csilk_ai_new() and freed via csilk_ai_free(). Thread-safe: an internal
+ *  mutex serializes concurrent calls on the same handle. */
 struct csilk_ai_s {
     const csilk_ai_driver_t* driver;       /**< Driver vtable (init, chat, embeddings, free). */
     void*                    driver_state; /**< Driver-private state (API key, base URL, etc.). */
+    csilk_mutex_t            mutex;        /**< Instance-level lock for concurrent access. */
 };
+
+static void
+ai_init_default_drivers(void)
+{
+    _csilk_ai_register_observability();
+    CSILK_LOG_D("Lazy-initializing default cmodel AI drivers...");
+    _csilk_ai_cmodel_init_drivers();
+}
 
 static void
 ai_ensure_default_drivers(void)
 {
-    static int initialized = 0;
-    static int in_init = 0;
-    if (initialized || in_init) {
-        return;
-    }
-    in_init = 1;
-    _csilk_ai_register_observability();
-    CSILK_LOG_D("Lazy-initializing default cmodel AI drivers...");
-    _csilk_ai_cmodel_init_drivers();
-    in_init = 0;
-    initialized = 1;
+    registry_ensure_init();
+    csilk_once(&g_default_drivers_once, ai_init_default_drivers);
 }
 
 /** @brief Register an AI driver implementation in the global registry.
@@ -83,10 +99,12 @@ csilk_ai_register_driver(const csilk_ai_driver_t* driver)
     if (!driver || !driver->name) {
         return;
     }
-    ai_ensure_default_drivers();
+    registry_ensure_init();
+    csilk_mutex_lock(&g_registry_mutex);
     for (size_t i = 0; i < g_driver_count; i++) {
         if (strcmp(g_drivers[i]->name, driver->name) == 0) {
             g_drivers[i] = driver;
+            csilk_mutex_unlock(&g_registry_mutex);
             return;
         }
     }
@@ -96,6 +114,7 @@ csilk_ai_register_driver(const csilk_ai_driver_t* driver)
     } else {
         CSILK_LOG_E("Failed to register AI driver '%s': registry is full", driver->name);
     }
+    csilk_mutex_unlock(&g_registry_mutex);
 }
 
 /** @brief Linear search of the global driver registry by name.
@@ -105,11 +124,15 @@ static const csilk_ai_driver_t*
 find_driver(const char* name)
 {
     ai_ensure_default_drivers();
+    csilk_mutex_lock(&g_registry_mutex);
     for (size_t i = 0; i < g_driver_count; i++) {
         if (strcmp(g_drivers[i]->name, name) == 0) {
-            return g_drivers[i];
+            const csilk_ai_driver_t* d = g_drivers[i];
+            csilk_mutex_unlock(&g_registry_mutex);
+            return d;
         }
     }
+    csilk_mutex_unlock(&g_registry_mutex);
     return NULL;
 }
 
@@ -152,6 +175,13 @@ csilk_ai_new(const char* driver_name, const char* api_key, const char* base_url)
         return NULL;
     }
 
+    if (csilk_mutex_init(&ai->mutex) != 0) {
+        CSILK_LOG_E("Failed to initialize mutex for AI instance (driver: '%s')", driver_name);
+        driver->free(state);
+        free(ai);
+        return NULL;
+    }
+
     ai->driver = driver;
     ai->driver_state = state;
     CSILK_LOG_I("AI instance successfully created using driver '%s' (base_url: %s)",
@@ -177,8 +207,8 @@ csilk_ai_new(const char* driver_name, const char* api_key, const char* base_url)
  *  @param res [out] Receives the chat response, including content, tool calls,
  *              and token usage. Zeroed on each retry attempt.
  *  @return 0 on success, -1 if all retries are exhausted or parameters invalid.
- *  @note Not thread-safe. The caller must serialize access to the same
- *        csilk_ai_t handle. */
+ *  @note Thread-safe: an internal mutex serializes concurrent calls on the
+ *        same csilk_ai_t handle. */
 int
 csilk_ai_chat(csilk_ai_t* ai, const csilk_ai_chat_request_t* req, csilk_ai_chat_response_t* res)
 {
@@ -186,6 +216,8 @@ csilk_ai_chat(csilk_ai_t* ai, const csilk_ai_chat_request_t* req, csilk_ai_chat_
         CSILK_LOG_E("Invalid arguments provided to csilk_ai_chat");
         return -1;
     }
+
+    csilk_mutex_lock(&ai->mutex);
 
     char span_name[128];
     snprintf(span_name, sizeof(span_name), "AI:chat %s", req->model ? req->model : "default");
@@ -263,6 +295,7 @@ csilk_ai_chat(csilk_ai_t* ai, const csilk_ai_chat_request_t* req, csilk_ai_chat_
                         res->error_message);
 
     csilk_trace_span_end(span, status == 0 ? 1 : 2);
+    csilk_mutex_unlock(&ai->mutex);
     return status;
 }
 
@@ -496,7 +529,8 @@ csilk_ai_chat_async(csilk_ai_t*                    ai,
  * @param res   [out] Receives the embeddings values and error message.
  * @return 0 on success, -1 if the driver lacks embeddings support or
  *         parameters are invalid.
- * @note Not thread-safe on the same csilk_ai_t handle. */
+ * @note Thread-safe: an internal mutex serializes concurrent calls on the
+ *       same csilk_ai_t handle. */
 int
 csilk_ai_embeddings(csilk_ai_t*                     ai,
                     const char*                     model,
@@ -508,6 +542,8 @@ csilk_ai_embeddings(csilk_ai_t*                     ai,
         CSILK_LOG_E("Invalid arguments provided to csilk_ai_embeddings");
         return -1;
     }
+
+    csilk_mutex_lock(&ai->mutex);
 
     uint64_t start = csilk_io_hrtime();
     _csilk_ai_metrics_inc_requests();
@@ -521,6 +557,7 @@ csilk_ai_embeddings(csilk_ai_t*                     ai,
         CSILK_LOG_E("Failed to generate AI embeddings: driver '%s' does not support embeddings",
                     ai->driver->name);
         _csilk_ai_broadcast("ai_embeddings", model, -1, 0, 0, 0, res->error_message);
+        csilk_mutex_unlock(&ai->mutex);
         return -1;
     }
 
@@ -546,6 +583,7 @@ csilk_ai_embeddings(csilk_ai_t*                     ai,
     _csilk_ai_broadcast(
         "ai_embeddings", model, status, res->prompt_tokens, 0, duration, res->error_message);
 
+    csilk_mutex_unlock(&ai->mutex);
     return status;
 }
 
@@ -651,6 +689,7 @@ csilk_ai_free(csilk_ai_t* ai)
     if (ai->driver->free) {
         ai->driver->free(ai->driver_state);
     }
+    csilk_mutex_destroy(&ai->mutex);
     free(ai);
 }
 

@@ -7,6 +7,7 @@ include(CMakePackageConfigHelpers)
 option(CSILK_BUILD_SHARED "Build shared csilk_ai library" OFF)
 option(CSILK_BUILD_TESTS "Build csilk_ai unit tests" ON)
 option(CSILK_BUILD_EXAMPLES "Build csilk_ai examples" OFF)
+option(CSILK_BUILD_BENCHMARKS "Build csilk_ai benchmarks" OFF)
 
 find_package(csilk 2.0.0 REQUIRED)
 find_package(CURL REQUIRED)
@@ -46,6 +47,7 @@ set(CSILK_AI_SOURCES
     src/ai_context.c
     src/ai_trace.c
     src/cmodel_driver.c
+    src/cmodel_driver_specs.c
     src/tool_registry.c
 )
 
@@ -152,7 +154,8 @@ if(CSILK_BUILD_TESTS)
       test_ollama_mock
       test_ai_anthropic
       test_ai_trace
-      test_ai_ctx_trace)
+      test_ai_ctx_trace
+      test_ai_thread_safety)
     add_executable(${_t} tests/${_t}.c)
     target_compile_features(${_t} PRIVATE c_std_23)
     target_compile_options(${_t} PRIVATE -Wall -Wextra -UNDEBUG)
@@ -174,4 +177,11 @@ if(CSILK_BUILD_EXAMPLES)
     target_compile_features(${_ex} PRIVATE c_std_23)
     target_link_libraries(${_ex} PRIVATE csilk_ai::ai csilk::app)
   endforeach()
+endif()
+
+if(CSILK_BUILD_BENCHMARKS)
+  add_executable(bench_ai_registry benchmarks/bench_ai_registry.c)
+  target_compile_features(bench_ai_registry PRIVATE c_std_23)
+  target_compile_options(bench_ai_registry PRIVATE -O2)
+  target_link_libraries(bench_ai_registry PRIVATE csilk_ai::ai csilk::app Threads::Threads)
 endif()
