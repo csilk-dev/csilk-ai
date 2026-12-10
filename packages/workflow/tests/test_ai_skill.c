@@ -656,10 +656,12 @@ test_skill_sandbox(void)
     free(out);
 
 #if (defined(__linux__) && defined(CSILK_HAS_SECCOMP_SANDBOX)) || defined(__APPLE__)
-    /* 2. Network / socket syscall denial under sandbox:
-     *    Compile a tiny C helper binary under a temp exec root that attempts socket(AF_INET, SOCK_STREAM, 0).
-     *    Under the sandbox, seccomp filters the socket syscall and returns -1 with errno == EPERM.
-     *    The helper exits with code 42 on EPERM, or code 0 if socket succeeded. */
+    /* 2. Network denial under sandbox:
+     *    Compile a tiny C helper under a temp exec root that creates a TCP
+     *    socket and connects to 127.0.0.1:9.  Linux seccomp denies socket()
+     *    itself; macOS Seatbelt may allow socket() but deny connect().
+     *    Either denial exits 42; an unsandboxed helper gets ECONNREFUSED
+     *    and exits 0. */
     const char* root_dir = "/tmp/skill_sandbox_root";
     mkdir(root_dir, 0777);
     mkdir("/tmp/skill_sandbox_root/bin", 0777);
@@ -669,10 +671,22 @@ test_skill_sandbox(void)
     FILE*       hf = fopen(helper_src, "w");
     assert(hf);
     const char* c_code = "#include <sys/socket.h>\n"
+                         "#include <netinet/in.h>\n"
+                         "#include <arpa/inet.h>\n"
                          "#include <errno.h>\n"
+                         "#include <string.h>\n"
+                         "static int denied(void) {\n"
+                         "    return errno == EPERM || errno == EACCES || errno == ENETUNREACH;\n"
+                         "}\n"
                          "int main(void) {\n"
                          "    int s = socket(AF_INET, SOCK_STREAM, 0);\n"
-                         "    if (s < 0 && errno == EPERM) return 42;\n"
+                         "    if (s < 0) return denied() ? 42 : 0;\n"
+                         "    struct sockaddr_in a;\n"
+                         "    memset(&a, 0, sizeof(a));\n"
+                         "    a.sin_family = AF_INET;\n"
+                         "    a.sin_port = htons(9);\n"
+                         "    a.sin_addr.s_addr = htonl(0x7f000001);\n"
+                         "    if (connect(s, (struct sockaddr*)&a, sizeof(a)) < 0 && denied()) return 42;\n"
                          "    return 0;\n"
                          "}\n";
     assert(fwrite(c_code, 1, strlen(c_code), hf) == strlen(c_code));
@@ -682,7 +696,7 @@ test_skill_sandbox(void)
     snprintf(cmd, sizeof(cmd), "gcc %s -o %s", helper_src, helper_bin);
     assert(system(cmd) == 0);
 
-    /* 2a. With CSILK_SKILL_SANDBOX_FULL: socket() is intercepted by seccomp -> returns EPERM -> exit 42 */
+    /* 2a. With CSILK_SKILL_SANDBOX_FULL: network setup/connect is denied -> exit 42 */
     csilk_skill_exec_cfg_t sb_cfg = {
         .root = (char*)root_dir,
         .timeout_ms = 5000,
@@ -698,7 +712,7 @@ test_skill_sandbox(void)
     assert(out && strstr(out, "\"exit_code\":42"));
     free(out);
 
-    /* 2b. Without sandbox (flags = 0): socket() is not blocked by seccomp -> exit 0 */
+    /* 2b. Without sandbox (flags = 0): connect gets ECONNREFUSED, not a sandbox denial -> exit 0 */
     csilk_skill_exec_cfg_t nosb_cfg = {
         .root = (char*)root_dir,
         .timeout_ms = 5000,
