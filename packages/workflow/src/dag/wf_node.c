@@ -54,6 +54,7 @@ on_retry_timer(csilk_io_timer_t* handle)
                 work->node->id,
                 work->retry_count,
                 work->node->max_retries);
+    atomic_fetch_add(&work->ctx->wf->pending_workers, 1);
     csilk_io_queue_work(work->ctx->wf->loop, &work->req, worker_cb, after_worker_cb);
 }
 
@@ -124,6 +125,8 @@ after_worker_cb(csilk_io_work_t* req, int status)
     csilk_wf_node_t* node = work->node;
     csilk_data_t*    output = work->output;
 
+    atomic_fetch_sub(&ctx->wf->pending_workers, 1);
+
     if (work->timer_initialized && !work->is_timed_out) {
         csilk_io_timer_stop(&work->node_timer);
     }
@@ -147,6 +150,7 @@ after_worker_cb(csilk_io_work_t* req, int status)
             csilk_io_timer_start(&work->node_timer, on_retry_timer, node->retry_delay_ms, 0);
             return; // Wait for timer
         } else {
+            atomic_fetch_add(&ctx->wf->pending_workers, 1);
             csilk_io_queue_work(ctx->wf->loop, &work->req, worker_cb, after_worker_cb);
             return;
         }
@@ -472,6 +476,7 @@ execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input)
         csilk_io_timer_start(&work->node_timer, on_node_timeout, node->timeout_ms, 0);
     }
 
+    atomic_fetch_add(&ctx->wf->pending_workers, 1);
     csilk_io_queue_work(ctx->wf->loop, &work->req, worker_cb, after_worker_cb);
 }
 

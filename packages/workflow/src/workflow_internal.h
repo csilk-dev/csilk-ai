@@ -116,6 +116,10 @@ struct csilk_wf_s {
      * (e.g. Python waking up and calling free) races the loop thread's
      * unregister/cleanup tail and destroys ctx_mutex under it. */
     _Atomic int pending_completions;
+    /* Number of worker_cb executions in flight on the thread pool.
+     * csilk_wf_free() waits for this to reach 0 before destroying the
+     * workflow, otherwise a worker thread may access freed memory. */
+    _Atomic int pending_workers;
 };
 
 typedef struct csilk_wf_mem_node_s {

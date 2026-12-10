@@ -236,6 +236,12 @@ csilk_wf_free(csilk_wf_t* wf)
     if (wf->dist_unregister_fn) {
         wf->dist_unregister_fn(wf);
     }
+    /* Wait for any worker_cb still running on the thread pool: it accesses
+     * wf->monitor_mutex and node data, so destroying the workflow here
+     * would race it. */
+    while (atomic_load(&wf->pending_workers) > 0) {
+        csilk_thread_yield();
+    }
     /* Wait for any after_worker_cb completion block still running on the
      * loop thread: its tail (unregister_active_ctx, trace free, cleanup)
      * touches wf->ctx_mutex and the active-context registry, so destroying
