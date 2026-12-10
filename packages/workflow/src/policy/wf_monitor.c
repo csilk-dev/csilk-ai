@@ -76,22 +76,25 @@ csilk_wf_unregister_monitor(csilk_wf_t* wf, csilk_ctx_t* c)
 static void
 broadcast_monitor_event(csilk_wf_t* wf, const char* event, const char* node_id, const char* payload)
 {
+    csilk_mutex_lock(&wf->monitor_mutex);
     if (wf->monitor_count == 0) {
+        csilk_mutex_unlock(&wf->monitor_mutex);
         return;
     }
     csilk_json_t* msg = csilk_json_object();
     if (!msg || csilk_json_add_string(msg, "event", event) != 0 ||
         (node_id && csilk_json_add_string(msg, "node_id", node_id) != 0) ||
         (payload && csilk_json_add_string(msg, "data", payload) != 0)) {
+        csilk_mutex_unlock(&wf->monitor_mutex);
         csilk_json_free(msg);
         return;
     }
     char* json = csilk_json_serialize(msg, NULL);
     if (!json) {
+        csilk_mutex_unlock(&wf->monitor_mutex);
         csilk_json_free(msg);
         return;
     }
-    csilk_mutex_lock(&wf->monitor_mutex);
     for (size_t i = 0; i < wf->monitor_count;) {
         csilk_ctx_t* mc = wf->monitors[i];
         if (csilk_ctx_is_closed(mc)) {
