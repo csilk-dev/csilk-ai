@@ -42,6 +42,7 @@ static size_t                   g_driver_count = 0;
 static csilk_mutex_t g_registry_mutex;
 static csilk_once_t  g_registry_once        = CSILK_ONCE_INIT;
 static csilk_once_t  g_default_drivers_once = CSILK_ONCE_INIT;
+static _Thread_local int g_in_default_driver_init = 0;
 
 static void
 registry_sync_init(void)
@@ -76,9 +77,11 @@ struct csilk_ai_s {
 static void
 ai_init_default_drivers(void)
 {
+    g_in_default_driver_init = 1;
     _csilk_ai_register_observability();
     CSILK_LOG_D("Lazy-initializing default cmodel AI drivers...");
     _csilk_ai_cmodel_init_drivers();
+    g_in_default_driver_init = 0;
 }
 
 static void
@@ -100,6 +103,9 @@ csilk_ai_register_driver(const csilk_ai_driver_t* driver)
         return;
     }
     registry_ensure_init();
+    if (!g_in_default_driver_init) {
+        ai_ensure_default_drivers();
+    }
     csilk_mutex_lock(&g_registry_mutex);
     for (size_t i = 0; i < g_driver_count; i++) {
         if (strcmp(g_drivers[i]->name, driver->name) == 0) {
