@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build, Test, Tidy & Fuzz (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    name: Build, Test, Tidy & Fuzz (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.3' }})
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
       - name: Build & install csilk prefix
@@ -50,7 +50,7 @@ jobs:
         run: CC=clang bash ./scripts/build_all.sh --shared /tmp/csilk-prefix
 
   build-and-test-sanitizers:
-    name: Sanitizers ASan/UBSan (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    name: Sanitizers ASan/UBSan (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.3' }})
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
       - name: Build & install csilk prefix
@@ -93,7 +93,7 @@ jobs:
           bash ./scripts/build_all.sh /tmp/csilk-prefix
 
   build-and-test-tsan:
-    name: Sanitizers TSan (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    name: Sanitizers TSan (${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.3' }})
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -110,7 +110,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
       - name: Build & install csilk prefix
@@ -133,7 +133,7 @@ jobs:
           bash ./scripts/build_all.sh /tmp/csilk-prefix
 
   build-and-test-macos:
-    name: Build & Test (macOS, ${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    name: Build & Test (macOS, ${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.3' }})
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -148,7 +148,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
       - name: Build & install csilk prefix
@@ -171,7 +171,7 @@ jobs:
         run: bash ./scripts/build_all.sh --shared /tmp/csilk-prefix
 
   build-and-test-windows:
-    name: Build (Windows MSYS2 UCRT64, ${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.1' }})
+    name: Build (Windows MSYS2 UCRT64, ${{ github.event_name == 'schedule' && 'csilk@master' || 'csilk@v2.0.3' }})
     runs-on: windows-latest
     defaults:
       run:
@@ -202,7 +202,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.1' }}
+          ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
       - name: Build & install csilk prefix
