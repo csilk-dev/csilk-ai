@@ -382,13 +382,12 @@ _csilk_skill_apply_sandbox(int flags)
     if (!flags) {
         return 0;
     }
-    const char* profile =
-        "(version 1)\n(deny network-outbound)\n(deny network-inbound)\n";
-    /* sandbox_init() takes a char** out-parameter: on failure it allocates
-     * *errorbuf, which must be released with sandbox_free_error().  On
-     * success *errorbuf is always NULL. */
+    /* sandbox.h requires flags == SANDBOX_NAMED and a kSBXProfile* constant:
+     * inline SBPL and other flag values are reserved/unsupported.  Use the
+     * built-in network-deny profile.  On failure *errorbuf is allocated and
+     * must be released with sandbox_free_error(); on success it is NULL. */
     char* errbuf = NULL;
-    if (sandbox_init(profile, 0, &errbuf) != 0) {
+    if (sandbox_init(kSBXProfileNoNetwork, SANDBOX_NAMED, &errbuf) != 0) {
         if (errbuf) {
             sandbox_free_error(errbuf);
         }
