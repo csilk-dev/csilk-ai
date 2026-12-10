@@ -15,7 +15,7 @@ Extracted from `csilk-dev/csilk` (`contrib/`) with full git history preserved.
 
 | Package | CMake Target | Dependencies on `csilk` | Upstream `csilk-ai` Packages |
 |---|---|---|---|
-| [`packages/vector`](packages/vector/README.md) | `csilk_vector::vector` | `csilk::runtime`, `csilk::base` | None |
+| [`packages/vector`](packages/vector/README.md) | `csilk_vector::vector` (+ `csilk_vector::hnsw` sub-target) | `csilk::runtime`, `csilk::base` | None |
 | [`packages/raft`](packages/raft/README.md) | `csilk_raft::raft` | `csilk::runtime`, `csilk::base` | None |
 | [`packages/ai`](packages/ai/README.md) | `csilk_ai::ai` | `csilk::http`, `csilk::runtime`, `csilk::base` | None |
 | [`packages/workflow`](packages/workflow/README.md) | `csilk_workflow::workflow` | `csilk::app`, `csilk::http`, `csilk::runtime`, `csilk::base`, `csilk::mq` | `csilk_ai`, `csilk_vector`, `csilk_raft` |

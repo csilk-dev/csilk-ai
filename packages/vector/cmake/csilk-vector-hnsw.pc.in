@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: csilk-vector-hnsw
+Description: Standalone embedded HNSW vector index backend for csilk (no libcurl)
+Version: @PROJECT_VERSION@
+Requires: csilk-runtime csilk-base
+Libs: -L${libdir} -lcsilk_vector_hnsw
+Libs.private: -lm
+Cflags: -I${includedir}

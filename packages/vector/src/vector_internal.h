@@ -27,6 +27,16 @@ CSILK_INTERNAL float _csilk_simd_l2_distance(const float* a, const float* b, siz
 /** @brief Negative dot-product kernel. */
 CSILK_INTERNAL float _csilk_simd_dot_product(const float* a, const float* b, size_t dim);
 
+#include "csilk/drivers/vector.h"
+
+/** @brief Opaque vector-DB handle layout. Shared by the embedded HNSW
+ * sub-target (embedded facades + dispatch) and the driver registry (generic
+ * constructor); see csilk_vector_db_s in include/csilk/drivers/vector.h. */
+struct csilk_vector_db_s {
+    const csilk_vector_db_driver_t* driver; /* NULL = embedded HNSW handle */
+    void*                           state;  /* embedded: csilk_hnsw_index_t* */
+};
+
 typedef struct csilk_hnsw_node_s {
     uint32_t   id;
     char*      doc_id;
