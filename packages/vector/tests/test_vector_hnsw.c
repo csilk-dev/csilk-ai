@@ -191,7 +191,7 @@ test_hnsw_save_load_persistence(void)
     assert(_csilk_hnsw_search(idx, &vectors[0], 3, &orig_ids, &orig_scores, &orig_count) == 0);
     assert(orig_count == 3);
 
-    const char* snap_path = "/tmp/test_hnsw_snapshot.bin";
+    const char* snap_path = "test_hnsw_snapshot.bin";
     remove(snap_path);
     assert(_csilk_hnsw_save(idx, snap_path) == 0);
     _csilk_hnsw_index_free(idx);
@@ -325,7 +325,7 @@ test_hnsw_mmap_cold_start_and_db_api(void)
     assert(_csilk_hnsw_search(idx, &vectors[0], 5, &orig_ids, &orig_scores, &orig_count) == 0);
     assert(orig_count == 5);
 
-    const char* snap_path = "/tmp/test_hnsw_mmap_snapshot.bin";
+    const char* snap_path = "test_hnsw_mmap_snapshot.bin";
     remove(snap_path);
     assert(_csilk_hnsw_save(idx, snap_path) == 0);
     _csilk_hnsw_index_free(idx);
@@ -369,7 +369,7 @@ test_hnsw_mmap_cold_start_and_db_api(void)
     csilk_vector_search_response_free(&res);
 
     /* Test saving existing db through high-level API */
-    const char* snap_path2 = "/tmp/test_hnsw_mmap_snapshot2.bin";
+    const char* snap_path2 = "test_hnsw_mmap_snapshot2.bin";
     remove(snap_path2);
     assert(csilk_vector_db_save_embedded(vdb, snap_path2) == 0);
 
@@ -397,7 +397,7 @@ test_hnsw_corrupt_snapshot_rejected(void)
     /* Craft a minimal truncated/corrupt v2 snapshot header with reversed string/graph
      * offsets and out-of-bounds neighbor/string offsets — both load and mmap_open
      * must reject it cleanly without OOB reads or huge allocations. */
-    const char* bad_path = "/tmp/test_hnsw_bad_v2.bin";
+    const char* bad_path = "test_hnsw_bad_v2.bin";
     uint8_t     buf[256];
     memset(buf, 0, sizeof(buf));
 
@@ -467,13 +467,13 @@ static void
 test_hnsw_load_v1_legacy_and_error_paths(void)
 {
     assert(_csilk_hnsw_load(nullptr) == nullptr);
-    assert(_csilk_hnsw_load("/tmp/nonexistent_hnsw_file_xyz.bin") == nullptr);
+    assert(_csilk_hnsw_load("nonexistent_hnsw_file_xyz.bin") == nullptr);
     assert(_csilk_hnsw_mmap_open(nullptr) == nullptr);
-    assert(_csilk_hnsw_mmap_open("/tmp/nonexistent_hnsw_file_xyz.bin") == nullptr);
+    assert(_csilk_hnsw_mmap_open("nonexistent_hnsw_file_xyz.bin") == nullptr);
 
     /* 1. Empty index (node_count == 0) & dot-product (metric == 2) save/load/mmap */
     {
-        char empty_path[] = "/tmp/csilk_hnsw_empty_XXXXXX";
+        char empty_path[] = "csilk_hnsw_empty_XXXXXX";
         int  fd = csilk_test_mkstemp(empty_path);
         assert(fd >= 0);
         csilk_test_close(fd);
@@ -495,7 +495,7 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
 
     /* 2. Dot-product non-empty index save/load/mmap/search */
     {
-        char dot_path[] = "/tmp/csilk_hnsw_dot_XXXXXX";
+        char dot_path[] = "csilk_hnsw_dot_XXXXXX";
         int  fd = csilk_test_mkstemp(dot_path);
         assert(fd >= 0);
         csilk_test_close(fd);
@@ -524,7 +524,7 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
     }
 
     /* 3. Valid Version 1 legacy binary snapshot load + search */
-    char v1_path[] = "/tmp/csilk_hnsw_v1_XXXXXX";
+    char v1_path[] = "csilk_hnsw_v1_XXXXXX";
     int  v1_fd = csilk_test_mkstemp(v1_path);
     assert(v1_fd >= 0);
     FILE* fp = fdopen(v1_fd, "wb");
@@ -589,7 +589,7 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
 
     /* 4. Reject unknown version, bad magic, and corrupt V1 headers */
     {
-        char bad_path[] = "/tmp/csilk_hnsw_badfmt_XXXXXX";
+        char bad_path[] = "csilk_hnsw_badfmt_XXXXXX";
         int  bfd = csilk_test_mkstemp(bad_path);
         assert(bfd >= 0);
         FILE* bfp = fdopen(bfd, "wb");

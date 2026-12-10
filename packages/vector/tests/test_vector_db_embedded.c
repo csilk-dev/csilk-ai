@@ -109,7 +109,7 @@ test_vector_db_embedded_cfg(void)
     assert(csilk_vector_db_upsert(dbm, "default", &p2, 1) == 0);
     free(v2);
 
-    const char* snap = "/tmp/csilk_vector_cfg_test.snap";
+    const char* snap = "csilk_vector_cfg_test.snap";
     assert(csilk_vector_db_save_embedded(dbm, snap) == 0);
     csilk_vector_db_free(dbm);
 
