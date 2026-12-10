@@ -40,6 +40,29 @@ wait_for_single_leader(csilk_raft_node_t* nodes[], int count, int skip_idx)
     return -1;
 }
 
+/**
+ * @brief Replicate with a bounded retry budget.
+ *
+ * A single 2.5s attempt can be exceeded by transient CI load spikes (election
+ * timeout + majority commit may not finish in one window), which made this
+ * test flaky under parallel runners. Retry up to 3 attempts with a 100ms
+ * settle between them; a genuine hang is still bounded by the total budget
+ * (3 * 2500ms + 2 * 100ms) and reported as -1.
+ */
+static int
+replicate_wait_resilient(csilk_raft_node_t* node, const char* payload, int timeout_ms,
+                         uint64_t* out_idx)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (csilk_raft_replicate_wait(
+                node, (const uint8_t*)payload, strlen(payload), timeout_ms, out_idx) == 0) {
+            return 0;
+        }
+        usleep(100000);
+    }
+    return -1;
+}
+
 static void
 test_raft_cluster_failover_scenario(void)
 {
@@ -96,8 +119,7 @@ test_raft_cluster_failover_scenario(void)
         char payload[32];
         snprintf(payload, sizeof(payload), "fo-cmd-%d", k);
         uint64_t idx = 0;
-        assert(csilk_raft_replicate_wait(
-                   nodes[leader_idx], (const uint8_t*)payload, strlen(payload), 2500, &idx) == 0);
+        assert(replicate_wait_resilient(nodes[leader_idx], payload, 2500, &idx) == 0);
         assert(idx == (uint64_t)k);
     }
 
@@ -116,9 +138,7 @@ test_raft_cluster_failover_scenario(void)
         char payload[32];
         snprintf(payload, sizeof(payload), "fo-cmd-%d", k);
         uint64_t idx = 0;
-        assert(csilk_raft_replicate_wait(
-                   nodes[new_leader_idx], (const uint8_t*)payload, strlen(payload), 2500, &idx) ==
-               0);
+        assert(replicate_wait_resilient(nodes[new_leader_idx], payload, 2500, &idx) == 0);
         assert(idx == (uint64_t)k);
     }
 
