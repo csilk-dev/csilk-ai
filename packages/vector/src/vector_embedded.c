@@ -9,6 +9,7 @@
  */
 
 #include "csilk/drivers/vector.h"
+#include "hnsw_plugin.h"
 #include "vector_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -17,8 +18,9 @@
  * @brief Create an in-memory embedded vector DB backed by an HNSW index.
  *
  * Allocates a csilk_vector_db_t whose state is an HNSW index built with the
- * given dimensionality and distance metric. The returned handle has no driver
- * vtable, so upsert/search/free dispatch to the embedded HNSW implementation.
+ * given dimensionality and distance metric. The returned handle is tagged with
+ * the HNSW driver, so upsert/search/free dispatch through the uniform vtable
+ * path (same as remote drivers).
  *
  * @param dim    Vector dimensionality (must be non-zero).
  * @param metric Distance metric selector passed to the HNSW index.
@@ -28,19 +30,7 @@
 csilk_vector_db_t*
 csilk_vector_db_new_embedded(size_t dim, int metric)
 {
-    csilk_hnsw_index_t* index = _csilk_hnsw_index_new(dim, metric);
-    if (!index) {
-        return NULL;
-    }
-
-    csilk_vector_db_t* db = calloc(1, sizeof(csilk_vector_db_t));
-    if (!db) {
-        _csilk_hnsw_index_free(index);
-        return NULL;
-    }
-
-    db->state = index;
-    return db;
+    return _csilk_vector_embedded_new(_csilk_hnsw_index_new(dim, metric));
 }
 
 /**
@@ -54,22 +44,11 @@ csilk_vector_db_new_embedded(size_t dim, int metric)
 csilk_vector_db_t*
 csilk_vector_db_new_embedded_cfg(size_t dim, int metric, const csilk_hnsw_config_t* cfg)
 {
-    int                 m = cfg ? cfg->M : 0;
-    int                 ef_c = cfg ? cfg->ef_construction : 0;
-    int                 ef_s = cfg ? cfg->ef_search : 0;
-    csilk_hnsw_index_t* index = _csilk_hnsw_index_new_cfg(dim, metric, m, ef_c, ef_s);
-    if (!index) {
-        return NULL;
-    }
-
-    csilk_vector_db_t* db = calloc(1, sizeof(csilk_vector_db_t));
-    if (!db) {
-        _csilk_hnsw_index_free(index);
-        return NULL;
-    }
-
-    db->state = index;
-    return db;
+    int m    = cfg ? cfg->M : 0;
+    int ef_c = cfg ? cfg->ef_construction : 0;
+    int ef_s = cfg ? cfg->ef_search : 0;
+    return _csilk_vector_embedded_new(
+        _csilk_hnsw_index_new_cfg(dim, metric, m, ef_c, ef_s));
 }
 
 /**
@@ -82,7 +61,7 @@ csilk_vector_db_new_embedded_cfg(size_t dim, int metric, const csilk_hnsw_config
 int
 csilk_vector_db_set_ef_search(csilk_vector_db_t* db, int ef_search)
 {
-    if (!db || !db->state || db->driver != NULL) {
+    if (!db || !db->state || (db->driver && db->driver != &csilk_hnsw_driver)) {
         return -1;
     }
     return _csilk_hnsw_set_ef_search((csilk_hnsw_index_t*)db->state, ef_search);
@@ -124,7 +103,7 @@ csilk_vector_db_new_embedded_mmap(const char* filepath)
 int
 csilk_vector_db_save_embedded(csilk_vector_db_t* db, const char* filepath)
 {
-    if (!db || !filepath || !db->state || db->driver != NULL) {
+    if (!db || !filepath || !db->state || (db->driver && db->driver != &csilk_hnsw_driver)) {
         return -1;
     }
     return _csilk_hnsw_save((const csilk_hnsw_index_t*)db->state, filepath);

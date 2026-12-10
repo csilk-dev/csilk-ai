@@ -11,6 +11,7 @@
  */
 
 #include "csilk/drivers/vector.h"
+#include "hnsw_plugin.h"
 #include "vector_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -42,15 +43,16 @@ extern void _csilk_vector_milvus_init(void);
 /**
  * @brief Create a vector DB, either embedded or via a named remote driver.
  *
- * For the literal driver name "embedded" this delegates to
+ * For the driver names "hnsw" or the deprecated "embedded" this looks up the
+ * HNSW driver in the registry. The "embedded" string delegates to
  * csilk_vector_db_new_embedded() with a default 1536-dimension / cosine
- * configuration. Otherwise the driver registry is lazily initialised (Qdrant
- * and Milvus) and the matching driver's init() callback is invoked with the
- * endpoint and API key.
+ * configuration for backward compatibility. Otherwise the driver registry is
+ * lazily initialised (Qdrant, Milvus, HNSW) and the matching driver's init()
+ * callback is invoked with the endpoint and API key.
  *
- * @param driver_name Backend name ("embedded", "qdrant", "milvus", ...).
- * @param endpoint    Remote endpoint URL (ignored for embedded).
- * @param api_key     Optional API key (ignored for embedded).
+ * @param driver_name Backend name ("hnsw", "embedded", "qdrant", "milvus", ...).
+ * @param endpoint    Remote endpoint URL (ignored for embedded/hnsw).
+ * @param api_key     Optional API key (ignored for embedded/hnsw).
  * @return Newly allocated DB handle, or NULL if the driver is unknown,
  *         init() fails, or allocation fails. */
 csilk_vector_db_t*
@@ -60,15 +62,16 @@ csilk_vector_db_new(const char* driver_name, const char* endpoint, const char* a
         return NULL;
     }
 
-    if (strcmp(driver_name, "embedded") == 0) {
-        return csilk_vector_db_new_embedded(1536, 0);
-    }
-
     static int initialized = 0;
     if (!initialized) {
+        csilk_vector_db_register_driver(&csilk_hnsw_driver);
         _csilk_vector_qdrant_init();
         _csilk_vector_milvus_init();
         initialized = 1;
+    }
+
+    if (strcmp(driver_name, "embedded") == 0) {
+        return csilk_vector_db_new_embedded(1536, 0);
     }
 
     const csilk_vector_db_driver_t* driver = NULL;

@@ -20,6 +20,7 @@ set(CSILK_VECTOR_HNSW_SOURCES
     src/vector_hnsw_io.c
     src/vector_simd.c
     src/vector_embedded.c
+    src/hnsw_plugin.c
 )
 
 add_library(csilk_vector_hnsw STATIC ${CSILK_VECTOR_HNSW_SOURCES})

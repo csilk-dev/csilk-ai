@@ -31,7 +31,14 @@ CSILK_INTERNAL float _csilk_simd_dot_product(const float* a, const float* b, siz
 
 /** @brief Opaque vector-DB handle layout. Shared by the embedded HNSW
  * sub-target (embedded facades + dispatch) and the driver registry (generic
- * constructor); see csilk_vector_db_s in include/csilk/drivers/vector.h. */
+ * constructor); see csilk_vector_db_s in include/csilk/drivers/vector.h.
+ *
+ * @note The legacy convention was driver==NULL for embedded HNSW handles.
+ * Since the HNSW driver vtable (csilk_hnsw_driver in hnsw_plugin.c) heap
+ * handles are now tagged with db->driver = &csilk_hnsw_driver so that
+ * dispatch goes through the uniform vtable path.  mmap snapshot handles
+ * still use driver==NULL because they are read-only and must not route
+ * through the mutable driver vtable. */
 struct csilk_vector_db_s {
     const csilk_vector_db_driver_t* driver; /* NULL = embedded HNSW handle */
     void*                           state;  /* embedded: csilk_hnsw_index_t* */

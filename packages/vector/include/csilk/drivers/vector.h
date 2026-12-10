@@ -89,16 +89,11 @@ int csilk_simd_has_neon(void);
 
 /** @brief Create a native embedded SIMD HNSW vector database driver with the
  *  built-in default parameters (M=16, ef_construction=200, ef_search=64).
- *  @deprecated The embedded HNSW backend has been extracted into the
- *  csilk_vector_hnsw sub-target (csilk_vector::hnsw, since v2.2.0): link
- *  that target directly when you only need the embedded backend (no CURL /,
- *  remote drivers). Full extraction into an external plugin is still
- *  scheduled at the next major csilk ABI bump (SOVERSION 6 / v3.0), after
- *  which this constructor (and its _cfg/_mmap variants) will live in that
- *  plugin. Until then the function remains fully supported:
- *  - call csilk_vector_db_new_embedded_cfg() when you need to tune M / ef_*,
- *  - do NOT use the generic csilk_vector_db_new("embedded", ...) as a
- *    substitute: it hard-codes a 1536-dim / cosine default index.
+ *
+ *  The embedded HNSW backend lives in the csilk_vector_hnsw sub-target
+ *  (csilk_vector::hnsw): link that target directly when you only need the
+ *  embedded backend (no CURL / remote drivers).
+ *
  *  @param dim     Vector dimension (e.g. 1536).
  *  @param metric  Distance metric: 0=COSINE, 1=L2, 2=IP.
  *  @return Handle or NULL. */
@@ -166,16 +161,18 @@ csilk_vector_db_t* csilk_vector_db_new_embedded_mmap(const char* filepath);
 int csilk_vector_db_save_embedded(csilk_vector_db_t* db, const char* filepath);
 
 /** @brief Create a new Vector DB instance.
- * @param driver_name "qdrant", "milvus", "embedded", etc.
+ * @param driver_name "hnsw", "qdrant", "milvus", etc.
  * @param endpoint    API endpoint.
  * @param api_key     Optional API key.
  * @return Handle or NULL.
  *
- * @note The "embedded" driver_name is @deprecated: it hard-codes a
- * 1536-dim / cosine index and is kept only for backward compatibility.
- * Migrate to csilk_vector_db_new_embedded(dim, metric) (or the _cfg /
- * _mmap variants) and link the csilk_vector_hnsw sub-target directly when
- * you do not need the remote drivers.
+ * @note The "hnsw" driver name creates an embedded HNSW index with default
+ * parameters (1536-dim, cosine). For tuned parameters use
+ * csilk_vector_db_new_embedded_cfg() instead.
+ *
+ * @note The "embedded" driver_name is @deprecated: use "hnsw" or
+ * csilk_vector_db_new_embedded(dim, metric) directly. The "embedded" string
+ * is kept for backward compatibility and behaves identically to "hnsw".
  */
 csilk_vector_db_t*
 csilk_vector_db_new(const char* driver_name, const char* endpoint, const char* api_key);
