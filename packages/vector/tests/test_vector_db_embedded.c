@@ -12,7 +12,7 @@ test_vector_db_embedded_factory(void)
     size_t             dim = 128;
     csilk_vector_db_t* db = csilk_vector_db_new_embedded(dim, 0);
     assert(db != nullptr);
-    assert(csilk_simd_has_avx2() >= 0);
+    assert(csilk_simd_has_avx2() == 0 || csilk_simd_has_avx2() == 1);
 
     float* vec = calloc(dim, sizeof(float));
     for (size_t i = 0; i < dim; i++) {

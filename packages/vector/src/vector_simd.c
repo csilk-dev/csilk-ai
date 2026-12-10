@@ -20,6 +20,9 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 /**
  * @brief Report whether the CPU supports AVX2.
@@ -36,10 +39,32 @@ csilk_simd_has_avx2(void)
     return 1;
 #elif defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2");
+    /* __builtin_cpu_supports() returns a CPU feature mask; normalise it to
+     * the documented 0/1 boolean contract. */
+    return __builtin_cpu_supports("avx2") != 0;
 #else
     return 0;
 #endif
+#else
+    return 0;
+#endif
+}
+
+/**
+ * @brief Report whether the build targets NEON.
+ *
+ * On AArch64 the NEON (ASIMD) unit is mandatory, so a build on Apple Silicon
+ * or any 64-bit ARM host answers 1 at compile time; on 32-bit ARM it is 1
+ * only when the toolchain was configured for NEON (-mfpu=neon / -march).
+ * The distance kernels automatically use their NEON loops when available
+ * (4-wide float32), matching the AVX2 (8-wide) and scalar (1-wide) tiers.
+ *
+ * @return 1 if the kernels can use NEON instructions, 0 otherwise. */
+int
+csilk_simd_has_neon(void)
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    return 1;
 #else
     return 0;
 #endif
@@ -111,6 +136,22 @@ avx2_hsum256_ps(__m256 v)
 }
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+/** @brief Horizontal sum of a 4-lane float32 NEON vector.
+ *
+ * On AArch64 the Clang vaddvq reduction returns a scalar float32_t; on
+ * 32-bit ARM it returns a broadcast vector, so take lane 0. */
+static inline float
+neon_hsum128_f32(float32x4_t v)
+{
+#if defined(__aarch64__)
+    return (float)vaddvq_f32(v);
+#else
+    return vgetq_f32(vaddvq_f32(v), 0); /* 32-bit ARM */
+#endif
+}
+#endif
+
 /**
  * @brief Compute 1 - cosine similarity as a distance in [0, 2].
  *
@@ -148,6 +189,21 @@ _csilk_simd_cosine_distance(const float* a, const float* b, size_t dim)
     dot = (double)avx2_hsum256_ps(v_dot);
     norm_a = (double)avx2_hsum256_ps(v_na);
     norm_b = (double)avx2_hsum256_ps(v_nb);
+#endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t v_dot = vdupq_n_f32(0.0f);
+    float32x4_t v_na = vdupq_n_f32(0.0f);
+    float32x4_t v_nb = vdupq_n_f32(0.0f);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t va = vld1q_f32(a + i);
+        float32x4_t vb = vld1q_f32(b + i);
+        v_dot = vaddq_f32(v_dot, vmulq_f32(va, vb));
+        v_na = vaddq_f32(v_na, vmulq_f32(va, va));
+        v_nb = vaddq_f32(v_nb, vmulq_f32(vb, vb));
+    }
+    dot = (double)neon_hsum128_f32(v_dot);
+    norm_a = (double)neon_hsum128_f32(v_na);
+    norm_b = (double)neon_hsum128_f32(v_nb);
 #endif
 
     for (; i < dim; i++) {
@@ -201,6 +257,16 @@ _csilk_simd_l2_distance(const float* a, const float* b, size_t dim)
     }
     dist = (double)avx2_hsum256_ps(v_dist);
 #endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t v_dist = vdupq_n_f32(0.0f);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t va = vld1q_f32(a + i);
+        float32x4_t vb = vld1q_f32(b + i);
+        float32x4_t diff = vsubq_f32(va, vb);
+        v_dist = vaddq_f32(v_dist, vmulq_f32(diff, diff));
+    }
+    dist = (double)neon_hsum128_f32(v_dist);
+#endif
 
     for (; i < dim; i++) {
         double diff = (double)a[i] - (double)b[i];
@@ -238,6 +304,15 @@ _csilk_simd_dot_product(const float* a, const float* b, size_t dim)
         v_dot = _mm256_add_ps(v_dot, _mm256_mul_ps(va, vb));
     }
     dot = (double)avx2_hsum256_ps(v_dot);
+#endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t v_dot = vdupq_n_f32(0.0f);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t va = vld1q_f32(a + i);
+        float32x4_t vb = vld1q_f32(b + i);
+        v_dot = vaddq_f32(v_dot, vmulq_f32(va, vb));
+    }
+    dot = (double)neon_hsum128_f32(v_dot);
 #endif
 
     for (; i < dim; i++) {

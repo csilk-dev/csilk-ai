@@ -6,7 +6,7 @@ Tier: maintenance
 Review-By: 2027-06-30
 -->
 
-Standalone embedded HNSW vector index, SIMD distance kernels, and Milvus/Qdrant HTTP drivers extracted from `csilk`.
+Standalone embedded HNSW vector index, SIMD distance kernels (AVX2 on x86, NEON on ARM64/Apple Silicon, scalar fallback), and Milvus/Qdrant HTTP drivers extracted from `csilk`.
 
 ## Targets
 
@@ -63,7 +63,7 @@ target_link_libraries(my_app PRIVATE csilk_vector::hnsw)
 
 ## Tuning the Embedded HNSW Index
 
-The embedded driver exposes three HNSW parameters via `csilk_hnsw_config_t`:
+The embedded driver exposes three HNSW parameters via `csilk_hnsw_config_t`. The distance kernels use the widest SIMD tier the build targets — AVX2 (8-wide) on x86-64, NEON (4-wide) on AArch64/Apple Silicon, and a portable scalar tail otherwise — with a runtime probe available via `csilk_simd_has_avx2()` / `csilk_simd_has_neon()`.
 
 ```c
 #include <csilk/drivers/vector.h>

@@ -83,6 +83,10 @@ typedef struct {
 /** @brief Probes CPU support for AVX2 SIMD instructions. */
 int csilk_simd_has_avx2(void);
 
+/** @brief Probes whether the build targets NEON SIMD instructions (Apple
+ *  Silicon / 64-bit ARM: always available). */
+int csilk_simd_has_neon(void);
+
 /** @brief Create a native embedded SIMD HNSW vector database driver with the
  *  built-in default parameters (M=16, ef_construction=200, ef_search=64).
  *  @deprecated The embedded HNSW backend has been extracted into the
