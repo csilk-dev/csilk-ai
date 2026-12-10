@@ -266,6 +266,26 @@ csilk_ai_chat(csilk_ai_t* ai, const csilk_ai_chat_request_t* req, csilk_ai_chat_
     return status;
 }
 
+/*
+ * Heap-trace cleanup for the ctx defer in csilk_ai_chat_ctx().
+ *
+ * csilk_ai_trace_free() only releases the sub-field allocations and is
+ * intentionally safe on stack-embedded traces, so it does NOT free the
+ * struct. A trace obtained from csilk_ai_trace_new() is heap-owned and
+ * must have its struct freed by the owner; otherwise it leaks. This
+ * wrapper performs both steps so the ctx defer fully releases it.
+ */
+static void
+_csilk_ai_trace_heap_defer(void* p)
+{
+    csilk_ai_trace_t* t = (csilk_ai_trace_t*)p;
+    if (!t) {
+        return;
+    }
+    csilk_ai_trace_free(t);
+    free(t);
+}
+
 int
 csilk_ai_chat_ctx(csilk_ai_t*                    ai,
                   csilk_ctx_t*                   ctx,
@@ -292,7 +312,7 @@ csilk_ai_chat_ctx(csilk_ai_t*                    ai,
                 trace->total_tokens = res->total_tokens;
             }
             csilk_set(ctx, "ai_trace", trace);
-            csilk_ctx_defer(ctx, (void (*)(void*))csilk_ai_trace_free, trace);
+            csilk_ctx_defer(ctx, _csilk_ai_trace_heap_defer, trace);
         }
     }
     return rc;

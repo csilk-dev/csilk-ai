@@ -326,7 +326,12 @@ void csilk_ai_trace_init(csilk_ai_trace_t* t, int64_t user_id, int64_t session_i
 csilk_ai_trace_t* csilk_ai_trace_new(int64_t user_id, int64_t session_id);
 
 /**
- * @brief Free resources associated with a trace struct.
+ * @brief Release the sub-field allocations of a trace struct.
+ *
+ * Clears and frees input_messages / output_content / system_prompt /
+ * error_message / metadata. This is safe on both stack-embedded and heap
+ * traces. It does NOT free the struct itself: for a trace obtained from
+ * csilk_ai_trace_new(), the caller must free(t) after calling this.
  */
 void csilk_ai_trace_free(csilk_ai_trace_t* t);
 
