@@ -8,6 +8,7 @@ Extracted from `csilk-dev/csilk` (`contrib/`) with full git history preserved.
 
 | `csilk-ai` | Required `csilk` | Notes |
 |---|---|---|
+| `v2.2.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | Linux / macOS build+test; Windows (UCRT) build-only. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the platform capability matrix. `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 | `v2.1.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | Builds & tests on Linux, macOS; compiles on Windows (UCRT/MSYS2, no stdio-subprocess tests). `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 | `v2.0.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 
