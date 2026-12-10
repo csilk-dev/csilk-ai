@@ -113,8 +113,10 @@ jobs:
           ref: ${{ github.event_name == 'schedule' && 'master' || 'v2.0.3' }}
           path: _csilk
 
-      - name: Build & install csilk prefix
+      - name: Build & install csilk prefix (with TSan)
         run: |
+          CC=clang \
+          CFLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
           cmake -B _csilk_build -S _csilk \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_BUILD_TYPE=Release \
