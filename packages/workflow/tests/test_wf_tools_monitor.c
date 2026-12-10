@@ -1,3 +1,12 @@
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_wf_tools_monitor requires POSIX pthreads (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 /**
  * @file test_wf_tools_monitor.c
  * @brief Unit tests for the workflow tool-registry growth paths and the
@@ -148,3 +157,5 @@ main(void)
     printf("test_wf_tools_monitor: ALL PASSED\n");
     return 0;
 }
+
+#endif /* !_WIN32 */

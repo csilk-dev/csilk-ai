@@ -1,3 +1,12 @@
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <stdio.h>
+int main(void)
+{
+    printf("SKIP: test_workflow_dsl requires POSIX pthreads (not ported to Windows)\n");
+    return 0;
+}
+#else
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,3 +105,5 @@ main(void)
     printf("All test_workflow_dsl tests passed!\n");
     return 0;
 }
+
+#endif /* !_WIN32 */
