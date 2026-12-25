@@ -541,6 +541,7 @@ csilk_raft_add_node(csilk_raft_node_t* node, const char* peer_id, const char* pe
     csilk_raft_topology_cb_t top_cb = node->topology_cb;
     void*                    top_ud = node->topology_user_data;
     csilk_mutex_unlock(&node->mutex);
+    _raft_flush_apply_callbacks(node);
     if (top_cb) {
         top_cb(node, CSILK_RAFT_TOPOLOGY_NODE_JOINED, peer_id, peer_addr, top_ud);
     }
@@ -630,6 +631,7 @@ csilk_raft_remove_node(csilk_raft_node_t* node, const char* peer_id)
     }
 
     csilk_mutex_unlock(&node->mutex);
+    _raft_flush_apply_callbacks(node);
     return 0;
 }
 

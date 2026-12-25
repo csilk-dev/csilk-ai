@@ -157,6 +157,9 @@ typedef struct {
 
 struct csilk_raft_node_s {
     csilk_mutex_t       mutex;
+    /* Serializes apply/snapshot callback delivery (never held together with
+     * a user callback on another node's mutex; taken before node->mutex). */
+    csilk_mutex_t       apply_mutex;
     csilk_cond_t        commit_cond;
     csilk_raft_role_t   role;
     csilk_raft_config_t config;
@@ -222,9 +225,10 @@ struct csilk_raft_node_s {
     csilk_raft_topology_cb_t topology_cb;
     void*                    topology_user_data;
 
-    /* Flag set when apply_cb/snapshot_apply_cb must be invoked after the
+    /* Flags set when apply_cb/snapshot_apply_cb must be invoked after the
      * node->mutex is released (to avoid blocking the consensus state
-     * machine on slow user I/O inside the lock). */
+     * machine on slow user I/O inside the lock). With an apply_cb set,
+     * last_applied is the last entry actually delivered to it. */
     int apply_cb_pending;
     int snapshot_apply_cb_pending;
 };

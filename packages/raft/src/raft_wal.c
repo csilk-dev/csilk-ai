@@ -648,6 +648,7 @@ csilk_raft_node_new(const csilk_raft_config_t* config)
                                 node->config.sync_interval_ms);
     node->listen_fd = -1;
     csilk_mutex_init(&node->mutex);
+    csilk_mutex_init(&node->apply_mutex);
     csilk_cond_init(&node->commit_cond);
 
     uint64_t now = _csilk_raft_wal_now_ms();
@@ -703,6 +704,7 @@ csilk_raft_node_free(csilk_raft_node_t* node)
     csilk_mutex_unlock(&node->mutex);
 
     csilk_cond_destroy(&node->commit_cond);
+    csilk_mutex_destroy(&node->apply_mutex);
     csilk_mutex_destroy(&node->mutex);
     free(node);
 }
@@ -745,6 +747,7 @@ csilk_raft_quorum_ack(csilk_raft_node_t* node, size_t ack_nodes)
     }
     uint64_t committed = node->commit_index;
     csilk_mutex_unlock(&node->mutex);
+    _raft_flush_apply_callbacks(node);
     return committed;
 }
 

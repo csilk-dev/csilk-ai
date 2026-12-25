@@ -148,13 +148,65 @@ raft_step_down_locked(csilk_raft_node_t* node, uint64_t new_term)
     (void)_raft_wal_save_meta_locked(node);
 }
 
+/* Re-entrancy guard: a user apply callback that calls back into a public API
+ * (which flushes again) must not self-deadlock on apply_mutex. The outer
+ * flush loop keeps delivering until it catches up, so the nested call can
+ * simply return. */
+static _Thread_local const csilk_raft_node_t* t_raft_flushing_node = NULL;
+
+static int
+raft_entry_is_conf(const csilk_raft_log_entry_t* ent)
+{
+    if (!ent->data || ent->len < sizeof(csilk_raft_conf_entry_hdr_t)) {
+        return 0;
+    }
+    uint32_t magic = 0;
+    memcpy(&magic, ent->data, sizeof(magic));
+    return magic == CSILK_RAFT_CONF_MAGIC;
+}
+
+/**
+ * @brief Advance the apply cursor after commit_index moved.
+ *
+ * Without an entry callback last_applied simply follows commit_index. With a
+ * callback, last_applied is the index of the last entry actually handed to
+ * the state machine: it is advanced one entry at a time by
+ * _raft_flush_apply_callbacks() (outside node->mutex), so every committed
+ * entry is delivered exactly once and in index order. Here we only flag that
+ * delivery is pending.
+ */
 void
 _raft_apply_committed_locked(csilk_raft_node_t* node)
 {
-    if (!node) {
+    if (!node || node->last_applied >= node->commit_index) {
         return;
     }
+    if (node->apply_cb) {
+        node->apply_cb_pending = 1;
+        return;
+    }
+    while (node->last_applied < node->commit_index) {
+        uint64_t next_idx = node->last_applied + 1ULL;
+        if (next_idx <= node->log_base_index) {
+            node->last_applied = node->log_base_index;
+            continue;
+        }
+        if (!_raft_log_get_locked(node, next_idx)) {
+            break;
+        }
+        node->last_applied = next_idx;
+    }
+}
 
+/* Copy the next deliverable committed entry (skipping internal CFG1 entries)
+ * and advance last_applied past it. Returns 1 when an entry was copied. */
+static int
+raft_take_next_entry_locked(csilk_raft_node_t* node,
+                            uint64_t*          idx,
+                            uint64_t*          term,
+                            uint8_t**          data,
+                            size_t*            len)
+{
     while (node->last_applied < node->commit_index) {
         uint64_t next_idx = node->last_applied + 1ULL;
         if (next_idx <= node->log_base_index) {
@@ -163,104 +215,110 @@ _raft_apply_committed_locked(csilk_raft_node_t* node)
         }
         const csilk_raft_log_entry_t* ent = _raft_log_get_locked(node, next_idx);
         if (!ent) {
-            break;
+            return 0;
+        }
+        if (!ent->data || raft_entry_is_conf(ent)) {
+            /* Internal membership records never reach the user callback. */
+            node->last_applied = next_idx;
+            continue;
+        }
+        uint8_t* copy = malloc(ent->len ? ent->len : 1U);
+        if (!copy) {
+            /* Leave the entry undelivered; a later flush retries it. */
+            return 0;
+        }
+        if (ent->len > 0) {
+            memcpy(copy, ent->data, ent->len);
         }
         node->last_applied = next_idx;
-        if (ent->data && ent->len >= sizeof(csilk_raft_conf_entry_hdr_t)) {
-            const csilk_raft_conf_entry_hdr_t* chdr = (const csilk_raft_conf_entry_hdr_t*)ent->data;
-            if (chdr->magic == CSILK_RAFT_CONF_MAGIC) {
-                /* Internal configuration entry, skip user apply callback */
-                continue;
-            }
-        }
-        if (node->apply_cb) {
-            /* Defer the user callback: record the pending flag so the
-             * caller can invoke apply_cb AFTER releasing node->mutex.
-             * This prevents a slow user I/O from blocking the entire
-             * consensus state machine (election, log replication, heartbeat). */
-            node->apply_cb_pending = 1;
-            /* Store the entry data pointer indirectly via last_applied so
-             * the deferred call can re-read it from the log. */
-        }
+        *idx = next_idx;
+        *term = ent->term;
+        *data = copy;
+        *len = ent->len;
+        return 1;
     }
+    return 0;
 }
 
 /**
- * @brief Invoke any pending apply_cb / snapshot_apply_cb outside the lock.
- * Must be called after csilk_mutex_unlock(&node->mutex).
- * Safe to call unconditionally; no-ops if nothing is pending.
+ * @brief Invoke pending snapshot / entry callbacks outside node->mutex.
+ *
+ * Must be called after csilk_mutex_unlock(&node->mutex); safe to call
+ * unconditionally. Delivery is serialized by node->apply_mutex and always
+ * applies a pending snapshot BEFORE any log entry that follows it, then every
+ * committed entry in index order.
  */
 void
 _raft_flush_apply_callbacks(csilk_raft_node_t* node)
 {
-    if (!node) {
+    if (!node || t_raft_flushing_node == node) {
         return;
     }
+    csilk_mutex_lock(&node->apply_mutex);
+    const csilk_raft_node_t* prev_flushing = t_raft_flushing_node;
+    t_raft_flushing_node = node;
 
-    /* Deferred log-entry apply callback */
-    uint64_t              idx = 0;
-    uint64_t              term = 0;
-    uint8_t*              data = NULL;
-    size_t                len = 0;
-    csilk_raft_apply_cb_t apply_cb = NULL;
-    void*                 apply_user_data = NULL;
-
-    /* Deferred snapshot apply callback */
+    /* Step A: snapshot first, so later entries apply on top of it. */
     uint64_t                       snap_idx = 0;
     uint64_t                       snap_term = 0;
     uint8_t*                       snap_data = NULL;
     size_t                         snap_len = 0;
     csilk_raft_snapshot_apply_cb_t snap_cb = NULL;
+    void*                          user_data = NULL;
 
     csilk_mutex_lock(&node->mutex);
-    if (node->apply_cb_pending) {
-        idx = node->last_applied;
-        const csilk_raft_log_entry_t* ent = _raft_log_get_locked(node, idx);
-        if (ent && ent->data) {
-            term = ent->term;
-            len = ent->len;
-            data = malloc(len ? len : 1U);
-            if (data) {
-                if (len > 0) {
-                    memcpy(data, ent->data, len);
-                }
-            } else {
-                len = 0;
-            }
-        }
-        apply_cb = node->apply_cb;
-        apply_user_data = node->apply_user_data;
-        node->apply_cb_pending = 0;
-    }
-
     if (node->snapshot_apply_cb_pending) {
+        node->snapshot_apply_cb_pending = 0;
         snap_idx = node->snapshot_last_index;
         snap_term = node->snapshot_last_term;
         if (node->snapshot_data) {
             snap_len = node->snapshot_len;
             snap_data = malloc(snap_len ? snap_len : 1U);
-            if (snap_data) {
-                if (snap_len > 0) {
-                    memcpy(snap_data, node->snapshot_data, snap_len);
-                }
-            } else {
-                snap_len = 0;
+            if (snap_data && snap_len > 0) {
+                memcpy(snap_data, node->snapshot_data, snap_len);
             }
         }
+        if (node->last_applied < snap_idx) {
+            node->last_applied = snap_idx;
+        }
         snap_cb = node->snapshot_apply_cb;
-        apply_user_data = node->apply_user_data;
-        node->snapshot_apply_cb_pending = 0;
+        user_data = node->apply_user_data;
     }
     csilk_mutex_unlock(&node->mutex);
-
-    if (data && apply_cb) {
-        apply_cb(idx, term, data, len, apply_user_data);
-    }
-    free(data);
     if (snap_data && snap_cb) {
-        snap_cb(snap_idx, snap_term, snap_data, snap_len, apply_user_data);
+        snap_cb(snap_idx, snap_term, snap_data, snap_len, user_data);
     }
     free(snap_data);
+
+    /* Step B: committed entries, one at a time, in index order. */
+    for (;;) {
+        uint64_t idx = 0;
+        uint64_t term = 0;
+        uint8_t* data = NULL;
+        size_t   len = 0;
+
+        csilk_mutex_lock(&node->mutex);
+        csilk_raft_apply_cb_t apply_cb = node->apply_cb;
+        if (!apply_cb) {
+            node->apply_cb_pending = 0;
+            _raft_apply_committed_locked(node);
+            csilk_mutex_unlock(&node->mutex);
+            break;
+        }
+        if (!raft_take_next_entry_locked(node, &idx, &term, &data, &len)) {
+            node->apply_cb_pending = 0;
+            csilk_mutex_unlock(&node->mutex);
+            break;
+        }
+        user_data = node->apply_user_data;
+        csilk_mutex_unlock(&node->mutex);
+
+        apply_cb(idx, term, data, len, user_data);
+        free(data);
+    }
+
+    t_raft_flushing_node = prev_flushing;
+    csilk_mutex_unlock(&node->apply_mutex);
 }
 
 static void

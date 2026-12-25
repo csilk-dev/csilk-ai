@@ -239,6 +239,141 @@ test_raft_relisten_with_running_transport(void)
     printf("test_raft_relisten_with_running_transport passed\n");
 }
 
+/* Records every apply / snapshot callback in arrival order. */
+typedef struct {
+    int      n;
+    char     kind[32];   /* 'S' = snapshot, 'E' = entry */
+    uint64_t index[32];
+    int      saw_conf_magic;
+} apply_log_t;
+
+static void
+log_entry_cb(uint64_t index, uint64_t term, const uint8_t* data, size_t len, void* user_data)
+{
+    (void)term;
+    apply_log_t* lg = (apply_log_t*)user_data;
+    if (len >= 4) {
+        uint32_t magic = 0;
+        memcpy(&magic, data, sizeof(magic));
+        if (magic == CSILK_RAFT_CONF_MAGIC) {
+            lg->saw_conf_magic = 1;
+        }
+    }
+    if (lg->n < 32) {
+        lg->kind[lg->n] = 'E';
+        lg->index[lg->n] = index;
+        lg->n++;
+    }
+}
+
+static void
+log_snap_cb(uint64_t index, uint64_t term, const uint8_t* data, size_t len, void* user_data)
+{
+    (void)term;
+    (void)data;
+    (void)len;
+    apply_log_t* lg = (apply_log_t*)user_data;
+    if (lg->n < 32) {
+        lg->kind[lg->n] = 'S';
+        lg->index[lg->n] = index;
+        lg->n++;
+    }
+}
+
+static void
+test_raft_apply_delivers_every_entry_in_order(void)
+{
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 1;
+    cfg.cluster_size = 1;
+    csilk_raft_node_t* node = csilk_raft_node_new(&cfg);
+    assert(node != nullptr);
+    assert(csilk_raft_node_start(node) == 0); /* single node -> leader */
+
+    apply_log_t lg;
+    memset(&lg, 0, sizeof(lg));
+    assert(csilk_raft_set_apply_cb(node, log_entry_cb, log_snap_cb, &lg) == 0);
+
+    /* (a) A batch of 5 entries committed at once: previously only the last
+     * one reached apply_cb. */
+    for (int i = 0; i < 5; i++) {
+        char msg[16];
+        int  n = snprintf(msg, sizeof(msg), "e-%d", i + 1);
+        assert(csilk_raft_append_log(node, (const uint8_t*)msg, (size_t)n) == (uint64_t)(i + 1));
+    }
+    assert(csilk_raft_quorum_ack(node, 1) == 5);
+    assert(lg.n == 5);
+    for (int i = 0; i < 5; i++) {
+        assert(lg.kind[i] == 'E' && lg.index[i] == (uint64_t)(i + 1));
+    }
+    assert(csilk_raft_get_last_applied(node) == 5);
+
+    /* (b) A batch ending with an internal CFG1 membership record: the user
+     * entries are delivered, the CFG1 bytes never are. */
+    assert(csilk_raft_append_log(node, (const uint8_t*)"e-6", 3) == 6);
+    uint8_t conf[sizeof(csilk_raft_conf_entry_hdr_t)];
+    memset(conf, 0, sizeof(conf));
+    uint32_t magic = CSILK_RAFT_CONF_MAGIC;
+    memcpy(conf, &magic, sizeof(magic));
+    assert(csilk_raft_append_log(node, conf, sizeof(conf)) == 7);
+    assert(csilk_raft_quorum_ack(node, 1) == 7);
+    assert(lg.n == 6 && lg.index[5] == 6);
+    assert(lg.saw_conf_magic == 0);
+    assert(csilk_raft_get_last_applied(node) == 7);
+
+    csilk_raft_node_free(node);
+    printf("test_raft_apply_delivers_every_entry_in_order passed\n");
+}
+
+static void
+test_raft_replay_applies_snapshot_before_entries(void)
+{
+    char dir[] = "/tmp/csilk_raft_replay_XXXXXX";
+    assert(csilk_test_mkdtemp(dir) != nullptr);
+
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 1;
+    cfg.cluster_size = 1;
+    cfg.wal_dir = dir;
+    csilk_raft_node_t* node = csilk_raft_node_new(&cfg);
+    assert(node != nullptr);
+    assert(csilk_raft_node_start(node) == 0); /* single node -> leader */
+
+    for (int i = 0; i < 3; i++) {
+        assert(csilk_raft_append_log(node, (const uint8_t*)"pre", 3) != 0);
+    }
+    assert(csilk_raft_quorum_ack(node, 1) == 3);
+    assert(csilk_raft_snapshot_create(node, (const uint8_t*)"STATE", 5) == 0);
+    assert(csilk_raft_append_log(node, (const uint8_t*)"post-4", 6) == 4);
+    assert(csilk_raft_append_log(node, (const uint8_t*)"post-5", 6) == 5);
+    assert(csilk_raft_quorum_ack(node, 1) == 5);
+
+    /* Simulate a freshly recovered state machine that has applied nothing. */
+    csilk_mutex_lock(&node->mutex);
+    node->last_applied = 0;
+    csilk_mutex_unlock(&node->mutex);
+
+    apply_log_t lg;
+    memset(&lg, 0, sizeof(lg));
+    assert(csilk_raft_set_apply_cb(node, log_entry_cb, log_snap_cb, &lg) == 0);
+    assert(csilk_raft_replay_committed(node) == 0);
+
+    /* Snapshot (index 3) must be applied before entries 4 and 5; previously
+     * the entry callback fired first and the older snapshot overwrote it. */
+    assert(lg.n == 3);
+    assert(lg.kind[0] == 'S' && lg.index[0] == 3);
+    assert(lg.kind[1] == 'E' && lg.index[1] == 4);
+    assert(lg.kind[2] == 'E' && lg.index[2] == 5);
+
+    csilk_raft_node_free(node);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
+    (void)system(cmd);
+    printf("test_raft_replay_applies_snapshot_before_entries passed\n");
+}
+
 int
 main(void)
 {
@@ -247,6 +382,8 @@ main(void)
     test_raft_three_node_election_and_replication();
     test_raft_node_lifecycle_and_callbacks();
     test_raft_relisten_with_running_transport();
+    test_raft_apply_delivers_every_entry_in_order();
+    test_raft_replay_applies_snapshot_before_entries();
     printf("All test_raft_consensus tests passed successfully!\n");
     return 0;
 }
