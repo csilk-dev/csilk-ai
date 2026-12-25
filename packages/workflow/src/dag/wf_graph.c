@@ -236,6 +236,7 @@ csilk_wf_free(csilk_wf_t* wf)
     if (wf->dist_unregister_fn) {
         wf->dist_unregister_fn(wf);
     }
+    atomic_store(&wf->destroying, 1);
     /* Wait for any worker_cb still running on the thread pool: it accesses
      * wf->monitor_mutex and node data, so destroying the workflow here
      * would race it. */
@@ -264,7 +265,10 @@ csilk_wf_free(csilk_wf_t* wf)
     }
     free(wf->tools);
     for (size_t i = 0; i < wf->monitor_count; i++) {
-        wf->monitors[i] = NULL;
+        if (wf->monitors[i]) {
+            csilk_ctx_unref(wf->monitors[i]);
+            wf->monitors[i] = NULL;
+        }
     }
     free(wf->monitors);
     csilk_mutex_destroy(&wf->monitor_mutex);

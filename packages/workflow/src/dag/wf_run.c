@@ -123,6 +123,7 @@ _wf_run_ext_internal(csilk_wf_t*   wf,
     if (wf->ttl_sec > 0) {
         csilk_io_timer_init(wf->loop, &ctx->ttl_timer);
         ctx->ttl_timer.data = ctx;
+        ctx->ttl_timer_initialized = 1;
         csilk_io_timer_start(&ctx->ttl_timer, on_workflow_ttl, wf->ttl_sec * 1000, 0);
     }
 
@@ -184,7 +185,16 @@ _wf_run_ext_internal(csilk_wf_t*   wf,
     }
 
     if (active == 0) {
-        _wf_cleanup_ctx(ctx);
+        csilk_mutex_lock(&ctx->mutex);
+        int           paused = ctx->is_paused;
+        int           terminated = ctx->is_terminated;
+        csilk_data_t* final_out = ctx->final_output;
+        csilk_mutex_unlock(&ctx->mutex);
+        if (paused) {
+            _wf_cleanup_ctx(ctx);
+        } else {
+            _wf_complete_ctx(ctx, final_out, terminated);
+        }
     }
 
     return ret_exec_id;

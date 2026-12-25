@@ -120,6 +120,9 @@ struct csilk_wf_s {
      * csilk_wf_free() waits for this to reach 0 before destroying the
      * workflow, otherwise a worker thread may access freed memory. */
     _Atomic int pending_workers;
+    /* Set to 1 at the start of csilk_wf_free() so in-flight callbacks and
+     * retry timers bail out without re-queueing work. */
+    _Atomic int destroying;
 };
 
 typedef struct csilk_wf_mem_node_s {
@@ -149,7 +152,10 @@ struct csilk_wf_ctx_s {
     int                  is_paused;
     int*                 node_approved;
     csilk_io_timer_t     ttl_timer;
+    int                  ttl_timer_initialized;
     int                  is_ttl_expired;
+    int                  is_completed;
+    csilk_data_t*        final_output;
     csilk_wf_mem_node_t* memory_head;
 };
 
@@ -174,6 +180,9 @@ CSILK_INTERNAL void
 _wf_broadcast(csilk_wf_t* wf, const char* event, const char* node_id, const char* payload);
 CSILK_INTERNAL void
 _wf_execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input);
+CSILK_INTERNAL void
+_wf_complete_ctx(csilk_wf_ctx_t* ctx, csilk_data_t* output, int was_terminated);
+CSILK_INTERNAL void            register_active_ctx(csilk_wf_t* wf, csilk_wf_ctx_t* ctx);
 CSILK_INTERNAL void            _wf_cleanup_ctx(csilk_wf_ctx_t* ctx);
 CSILK_INTERNAL csilk_wf_ctx_t* _wf_find_active_ctx(csilk_wf_t* wf, const char* exec_id);
 CSILK_INTERNAL const char* _wf_run_ext_internal(csilk_wf_t*   wf,

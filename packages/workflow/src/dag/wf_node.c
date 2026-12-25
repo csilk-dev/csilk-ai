@@ -24,6 +24,7 @@ enum { MAX_WORKFLOW_STEPS = 1000 };
 
 void        execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input);
 static void after_worker_cb(csilk_io_work_t* req, int status);
+static void free_work(node_work_t* work);
 
 /** @brief Thread-pool work callback — executes a workflow node's
  *  handler on a background thread.
@@ -35,9 +36,14 @@ static void
 worker_cb(csilk_io_work_t* req)
 {
     node_work_t* work = (node_work_t*)req->data;
-    _wf_broadcast(work->ctx->wf, "node_start", work->node->id, NULL);
-    work->output = work->node->handler(work->ctx, work->input, work->node->user_data);
-    atomic_fetch_sub(&work->ctx->wf->pending_workers, 1);
+    csilk_wf_t*  wf = work->ctx->wf;
+    if (!atomic_load(&wf->destroying)) {
+        _wf_broadcast(wf, "node_start", work->node->id, NULL);
+        work->output = work->node->handler(work->ctx, work->input, work->node->user_data);
+    } else {
+        work->output = NULL;
+    }
+    atomic_fetch_sub(&wf->pending_workers, 1);
 }
 
 /**
@@ -51,12 +57,17 @@ static void
 on_retry_timer(csilk_io_timer_t* handle)
 {
     node_work_t* work = (node_work_t*)handle->data;
+    csilk_wf_t*  wf = work->ctx->wf;
+    if (atomic_load(&wf->destroying)) {
+        free_work(work);
+        return;
+    }
     CSILK_LOG_I("[Workflow] Retrying node '%s' (attempt %d/%d)...",
                 work->node->id,
                 work->retry_count,
                 work->node->max_retries);
-    atomic_fetch_add(&work->ctx->wf->pending_workers, 1);
-    csilk_io_queue_work(work->ctx->wf->loop, &work->req, worker_cb, after_worker_cb);
+    atomic_fetch_add(&wf->pending_workers, 1);
+    csilk_io_queue_work(wf->loop, &work->req, worker_cb, after_worker_cb);
 }
 
 /**
@@ -117,14 +128,56 @@ free_work(node_work_t* work)
  * 9. If no edges are triggered and no nodes are active, the workflow
  *    is complete: log WF_EV_END, deliver the final output via callback,
  *    and clean up the context. */
+CSILK_INTERNAL void
+_wf_complete_ctx(csilk_wf_ctx_t* ctx, csilk_data_t* output, int was_terminated)
+{
+    if (!ctx) {
+        return;
+    }
+    csilk_mutex_lock(&ctx->mutex);
+    if (ctx->is_completed) {
+        csilk_mutex_unlock(&ctx->mutex);
+        return;
+    }
+    ctx->is_completed = 1;
+    csilk_mutex_unlock(&ctx->mutex);
+
+    csilk_wf_t* wf = ctx->wf;
+    if (!was_terminated) {
+        _wf_wal_log_event(ctx, WF_EV_END, NULL, NULL);
+        _wf_broadcast(wf, "workflow_end", NULL, output ? (char*)output->value : NULL);
+        if (ctx->trace) {
+            ctx->trace->end_time = csilk_io_hrtime() / 1000;
+        }
+    }
+
+    csilk_data_t* cb_out = was_terminated ? NULL : output;
+    if (ctx->trace_callback) {
+        ctx->trace_callback(cb_out, ctx->trace);
+        ctx->trace = NULL;
+    } else if (ctx->callback) {
+        ctx->callback(cb_out);
+    }
+    if (ctx->trace) {
+        csilk_wf_trace_free(ctx->trace);
+        ctx->trace = NULL;
+    }
+    _wf_cleanup_ctx(ctx);
+}
+
 static void
 after_worker_cb(csilk_io_work_t* req, int status)
 {
     (void)status;
     node_work_t*     work = (node_work_t*)req->data;
     csilk_wf_ctx_t*  ctx = work->ctx;
+    csilk_wf_t*      wf = ctx->wf;
     csilk_wf_node_t* node = work->node;
     csilk_data_t*    output = work->output;
+
+    /* Hold the workflow alive across the entire completion block (including
+     * retry scheduling, user callbacks, and free_work). */
+    atomic_fetch_add(&wf->pending_completions, 1);
 
     if (work->timer_initialized && !work->is_timed_out) {
         csilk_io_timer_stop(&work->node_timer);
@@ -135,22 +188,24 @@ after_worker_cb(csilk_io_work_t* req, int status)
     }
 
     // Handle Retries before error logic
-    if (output == NULL && work->retry_count < node->max_retries) {
+    if (output == NULL && work->retry_count < node->max_retries && !atomic_load(&wf->destroying)) {
         work->retry_count++;
         CSILK_LOG_W(
             "[Workflow] Node '%s' failed, scheduled retry in %dms", node->id, node->retry_delay_ms);
 
         if (node->retry_delay_ms > 0) {
             if (!work->timer_initialized) {
-                csilk_io_timer_init(ctx->wf->loop, &work->node_timer);
+                csilk_io_timer_init(wf->loop, &work->node_timer);
                 work->node_timer.data = work;
                 work->timer_initialized = 1;
             }
             csilk_io_timer_start(&work->node_timer, on_retry_timer, node->retry_delay_ms, 0);
+            atomic_fetch_sub(&wf->pending_completions, 1);
             return; // Wait for timer
         } else {
-            atomic_fetch_add(&ctx->wf->pending_workers, 1);
-            csilk_io_queue_work(ctx->wf->loop, &work->req, worker_cb, after_worker_cb);
+            atomic_fetch_add(&wf->pending_workers, 1);
+            csilk_io_queue_work(wf->loop, &work->req, worker_cb, after_worker_cb);
+            atomic_fetch_sub(&wf->pending_completions, 1);
             return;
         }
     }
@@ -234,36 +289,22 @@ after_worker_cb(csilk_io_work_t* req, int status)
 
     if (terminated) {
         csilk_mutex_lock(&ctx->mutex);
-        ctx->nodes_active--;
-        int current_active = ctx->nodes_active;
+        ctx->final_output = NULL;
         csilk_mutex_unlock(&ctx->mutex);
-        if (current_active == 0) {
-            /* Hold the workflow alive across the user callback: the callback
-             * (e.g. a Python bridge) may free the workflow while we still
-             * touch ctx->trace and unregister the context below. */
-            csilk_wf_t* wf = ctx->wf;
-            atomic_fetch_add(&wf->pending_completions, 1);
-            if (ctx->trace_callback) {
-                ctx->trace_callback(NULL, ctx->trace);
-            } else if (ctx->callback) {
-                ctx->callback(NULL);
-            }
-            if (ctx->trace_callback) {
-                ctx->trace = NULL;
-            }
-            _wf_cleanup_ctx(ctx);
-            atomic_fetch_sub(&wf->pending_completions, 1);
-        }
+        int current_active = atomic_fetch_sub(&ctx->nodes_active, 1) - 1;
         free_work(work);
+        if (current_active == 0) {
+            _wf_complete_ctx(ctx, NULL, 1);
+        }
+        atomic_fetch_sub(&wf->pending_completions, 1);
         return;
     }
 
     if (output == NULL && node->error_target) {
         execute_node(ctx, node->error_target, NULL);
-        csilk_mutex_lock(&ctx->mutex);
-        ctx->nodes_active--;
-        csilk_mutex_unlock(&ctx->mutex);
+        atomic_fetch_sub(&ctx->nodes_active, 1);
         free_work(work);
+        atomic_fetch_sub(&wf->pending_completions, 1);
         return;
     }
 
@@ -321,36 +362,17 @@ after_worker_cb(csilk_io_work_t* req, int status)
         }
     }
 
-    csilk_mutex_lock(&ctx->mutex);
-    ctx->nodes_active--;
-    int current_active = ctx->nodes_active;
-    csilk_mutex_unlock(&ctx->mutex);
-    if (triggered_count == 0 && current_active == 0) {
-        /* Hold the workflow alive across the user callback: the callback
-         * (e.g. a Python bridge) may free the workflow while we still touch
-         * ctx->trace, the WAL and the active-context registry below. */
-        csilk_wf_t* wf = ctx->wf;
-        atomic_fetch_add(&wf->pending_completions, 1);
-        _wf_wal_log_event(ctx, WF_EV_END, NULL, NULL);
-        _wf_broadcast(wf, "workflow_end", NULL, output ? (char*)output->value : NULL);
-        if (ctx->trace) {
-            ctx->trace->end_time = csilk_io_hrtime() / 1000;
-        }
-        if (ctx->trace_callback) {
-            ctx->trace_callback(output, ctx->trace);
-        } else if (ctx->callback) {
-            ctx->callback(output);
-        }
-        if (ctx->trace_callback) {
-            ctx->trace = NULL;
-        } else if (ctx->trace) {
-            csilk_wf_trace_free(ctx->trace);
-            ctx->trace = NULL;
-        }
-        _wf_cleanup_ctx(ctx);
-        atomic_fetch_sub(&wf->pending_completions, 1);
+    if (triggered_count == 0) {
+        csilk_mutex_lock(&ctx->mutex);
+        ctx->final_output = output;
+        csilk_mutex_unlock(&ctx->mutex);
     }
+    int current_active = atomic_fetch_sub(&ctx->nodes_active, 1) - 1;
     free_work(work);
+    if (triggered_count == 0 && current_active == 0) {
+        _wf_complete_ctx(ctx, output, 0);
+    }
+    atomic_fetch_sub(&wf->pending_completions, 1);
 }
 
 /** @brief Timer callback — marks a node as timed out.
@@ -361,6 +383,9 @@ static void
 on_node_timeout(csilk_io_timer_t* handle)
 {
     node_work_t* work = (node_work_t*)handle->data;
+    if (atomic_load(&work->ctx->wf->destroying)) {
+        return;
+    }
     work->is_timed_out = 1;
     CSILK_LOG_W(
         "[Workflow] Node '%s' timed out after %dms", work->node->id, work->node->timeout_ms);
@@ -411,7 +436,7 @@ execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input)
         ctx->is_paused = 1;
         // We increment nodes_active even for remote tasks so the workflow doesn't
         // finish while waiting for MQ. It acts as an "outstanding" task.
-        ctx->nodes_active++;
+        atomic_fetch_add(&ctx->nodes_active, 1);
         csilk_mutex_unlock(&ctx->mutex);
 
         csilk_json_t* task = csilk_json_object();
@@ -460,8 +485,8 @@ execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input)
 
     csilk_mutex_lock(&ctx->mutex);
     ctx->total_executions++;
-    ctx->nodes_active++;
     csilk_mutex_unlock(&ctx->mutex);
+    atomic_fetch_add(&ctx->nodes_active, 1);
 
     work->req.data = work;
     work->ctx = ctx;

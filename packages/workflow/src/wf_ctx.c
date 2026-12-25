@@ -198,7 +198,7 @@ _wf_cleanup_stale_ctx(csilk_wf_t* wf, const char* exec_id)
     if (stale) {
         csilk_mutex_lock(&stale->mutex);
         stale->is_terminated = 1;
-        int active = stale->nodes_active;
+        int active = atomic_load(&stale->nodes_active);
         csilk_mutex_unlock(&stale->mutex);
         if (active == 0) {
             _wf_cleanup_ctx(stale);
@@ -272,7 +272,7 @@ _wf_cleanup_ctx(csilk_wf_ctx_t* ctx)
         return;
     }
     unregister_active_ctx(ctx->wf, ctx);
-    if (ctx->wf->ttl_sec > 0) {
+    if (ctx->ttl_timer_initialized) {
         csilk_io_timer_stop(&ctx->ttl_timer);
         if (!csilk_io_is_closing((csilk_io_handle_t*)&ctx->ttl_timer)) {
             ctx->ttl_timer.data = ctx;

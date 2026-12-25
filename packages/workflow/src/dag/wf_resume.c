@@ -153,6 +153,7 @@ wf_resume_alloc_ctx(csilk_wf_t* wf,
     csilk_mutex_init(&ctx->arena_mutex);
     csilk_mutex_init(&ctx->trace_mutex);
     snprintf(ctx->exec_id, sizeof(ctx->exec_id), "%s", exec_id);
+    register_active_ctx(wf, ctx);
     return ctx;
 }
 
@@ -290,8 +291,15 @@ csilk_wf_signal_continue(csilk_wf_t*   wf,
     if (st.paused_node_id) {
         csilk_wf_node_t* n = csilk_wf_get_node(wf, st.paused_node_id);
         if (n) {
+            csilk_data_t* input_copy = NULL;
+            if (input) {
+                const char* type_str = input->type ? input->type : "application/octet-stream";
+                void*       val_copy =
+                    input->value ? (void*)csilk_wf_strdup(ctx, (const char*)input->value) : NULL;
+                input_copy = csilk_wf_data_new(ctx, type_str, val_copy);
+            }
             ctx->node_approved[n->index] = 1;
-            _wf_execute_node(ctx, n, input);
+            _wf_execute_node(ctx, n, input_copy);
         }
         free(st.paused_node_id);
     } else {

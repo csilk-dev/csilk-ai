@@ -289,48 +289,20 @@ resolve_templates(csilk_wf_ctx_t* ctx, const char* template)
 /* --- AI Node Handler --- */
 
 typedef struct {
-    csilk_wf_ctx_t*        ctx;
-    csilk_ai_tool_call_t*  tc;
-    char*                  result;
-    csilk_mutex_t*         mutex;
-    csilk_cond_t*          cond;
-    int*                   pending;
-    csilk_wf_tool_entry_t* discovered;
-    size_t                 discovered_count;
+    csilk_wf_tool_fn fn;
+    void*            user_data;
+    const char*      args;
+    char*            result;
 } sub_tool_work_t;
 
-/* Thread-pool callback: executes one tool call (registered or discovered). */
+/* Worker thread callback: executes one resolved tool call without occupying
+ * the libuv thread pool (avoiding thread-pool starvation deadlocks when called
+ * from inside a node handler running on that pool). */
 static void
-sub_worker_cb(csilk_io_work_t* req)
+sub_tool_thread_fn(void* arg)
 {
-    sub_tool_work_t* sw = (sub_tool_work_t*)req->data;
-    sw->result = NULL;
-    for (size_t j = 0; j < sw->ctx->wf->tool_count; j++) {
-        if (strcmp(sw->ctx->wf->tools[j].name, sw->tc->name) == 0) {
-            sw->result =
-                sw->ctx->wf->tools[j].fn(sw->tc->arguments, sw->ctx->wf->tools[j].user_data);
-            return;
-        }
-    }
-    for (size_t j = 0; j < sw->discovered_count; j++) {
-        if (strcmp(sw->discovered[j].name, sw->tc->name) == 0) {
-            sw->result = sw->discovered[j].fn(sw->tc->arguments, sw->discovered[j].user_data);
-            return;
-        }
-    }
-}
-
-/* Completion callback: decrements the pending tool-call counter and signals
- * the waiting main thread. */
-static void
-after_sub_worker_cb(csilk_io_work_t* req, int status)
-{
-    (void)status;
-    sub_tool_work_t* sw = (sub_tool_work_t*)req->data;
-    csilk_mutex_lock(sw->mutex);
-    (*sw->pending)--;
-    csilk_cond_signal(sw->cond);
-    csilk_mutex_unlock(sw->mutex);
+    sub_tool_work_t* sw = (sub_tool_work_t*)arg;
+    sw->result = sw->fn ? sw->fn(sw->args, sw->user_data) : NULL;
 }
 
 typedef struct {
@@ -531,36 +503,61 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
             msgs[msg_count].tool_call_id = NULL;
             msg_count++;
 
-            csilk_mutex_t m;
-            csilk_cond_t  c;
-            int           pending = (int)res.tool_call_count;
-            csilk_mutex_init(&m);
-            csilk_cond_init(&c);
             sub_tool_work_t* sws = calloc(res.tool_call_count, sizeof(sub_tool_work_t));
-            csilk_io_work_t* reqs = calloc(res.tool_call_count, sizeof(csilk_io_work_t));
+            csilk_thread_t*  threads = calloc(res.tool_call_count, sizeof(csilk_thread_t));
+            unsigned char*   started = calloc(res.tool_call_count, sizeof(unsigned char));
 
-            for (size_t i = 0; i < res.tool_call_count; i++) {
-                sws[i].ctx = ctx;
-                sws[i].tc = &res.tool_calls[i];
-                sws[i].mutex = &m;
-                sws[i].cond = &c;
-                sws[i].pending = &pending;
-                sws[i].discovered = discovered;
-                sws[i].discovered_count = discovered_count;
-                reqs[i].data = &sws[i];
-                csilk_io_queue_work(ctx->wf->loop, &reqs[i], sub_worker_cb, after_sub_worker_cb);
-            }
+            if (sws) {
+                for (size_t i = 0; i < res.tool_call_count; i++) {
+                    const char* tc_name = res.tool_calls[i].name;
+                    sws[i].args = res.tool_calls[i].arguments;
+                    if (tc_name) {
+                        for (size_t j = 0; j < ctx->wf->tool_count; j++) {
+                            if (ctx->wf->tools[j].name &&
+                                strcmp(ctx->wf->tools[j].name, tc_name) == 0) {
+                                sws[i].fn = ctx->wf->tools[j].fn;
+                                sws[i].user_data = ctx->wf->tools[j].user_data;
+                                break;
+                            }
+                        }
+                        if (!sws[i].fn) {
+                            for (size_t j = 0; j < discovered_count; j++) {
+                                if (discovered[j].name &&
+                                    strcmp(discovered[j].name, tc_name) == 0) {
+                                    sws[i].fn = discovered[j].fn;
+                                    sws[i].user_data = discovered[j].user_data;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
 
-            csilk_mutex_lock(&m);
-            while (pending > 0) {
-                csilk_cond_wait(&c, &m);
+                if (res.tool_call_count == 1 || !threads || !started) {
+                    for (size_t i = 0; i < res.tool_call_count; i++) {
+                        sub_tool_thread_fn(&sws[i]);
+                    }
+                } else {
+                    for (size_t i = 0; i < res.tool_call_count; i++) {
+                        if (csilk_thread_create(&threads[i], sub_tool_thread_fn, &sws[i]) == 0) {
+                            started[i] = 1;
+                        } else {
+                            sub_tool_thread_fn(&sws[i]);
+                        }
+                    }
+                    for (size_t i = 0; i < res.tool_call_count; i++) {
+                        if (started[i]) {
+                            csilk_thread_join(&threads[i]);
+                        }
+                    }
+                }
             }
-            csilk_mutex_unlock(&m);
 
             for (size_t i = 0; i < res.tool_call_count; i++) {
                 memset(&msgs[msg_count], 0, sizeof(csilk_ai_message_t));
-                msgs[msg_count].content = strdup(sws[i].result ?: "{}");
-                free((void*)sws[i].result);
+                char* res_str = (sws && sws[i].result) ? sws[i].result : NULL;
+                msgs[msg_count].content = strdup(res_str ? res_str : "{}");
+                free(res_str);
                 msgs[msg_count].tool_call_id =
                     strdup(res.tool_calls[i].id ? res.tool_calls[i].id : "");
                 msgs[msg_count].tool_calls = NULL;
@@ -568,10 +565,9 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
                 msg_count++;
             }
 
+            free(started);
+            free(threads);
             free(sws);
-            free(reqs);
-            csilk_mutex_destroy(&m);
-            csilk_cond_destroy(&c);
             csilk_ai_chat_response_free(&res);
             continue;
         }

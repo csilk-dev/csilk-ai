@@ -125,11 +125,60 @@ test_workflow_resume_hardening(void)
     printf("test_workflow_resume_hardening: PASS\n");
 }
 
+static char g_continued_val[128];
+
+static csilk_data_t*
+capture_continue_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
+{
+    (void)user_data;
+    if (input && input->value) {
+        snprintf(g_continued_val, sizeof(g_continued_val), "%s", (const char*)input->value);
+    }
+    return csilk_wf_data_new(ctx, "text/plain", csilk_wf_strdup(ctx, g_continued_val));
+}
+
+static void
+test_workflow_resume_ttl_and_input_copy(void)
+{
+    printf("Testing resume/signal_continue with TTL enabled and input deep-copy...\n");
+    mkdir("test_wals", 0755);
+
+    csilk_wf_t* wf = csilk_wf_new("ttl_resume_wf");
+    csilk_wf_set_persistence(wf, "test_wals");
+    csilk_wf_set_ttl(wf, 5);
+
+    csilk_wf_node_t* n_int = csilk_wf_add(wf, "gate", capture_continue_handler, nullptr);
+    csilk_wf_node_set_interactive(n_int, 1);
+    csilk_wf_node_set_entry(n_int, 1);
+
+    const char* id = csilk_wf_run(wf, nullptr, nullptr);
+    assert(id != nullptr);
+    strcpy(g_exec_id, id);
+    csilk_io_run(csilk_io_default_loop(), CSILK_IO_RUN_DEFAULT);
+
+    /* Calling resume on a paused TTL workflow must not touch uninitialized ttl_timer. */
+    csilk_wf_resume(wf, g_exec_id, nullptr);
+
+    /* Stack-backed input overwritten right after signal_continue() returns. */
+    g_continued_val[0] = '\0';
+    char         buf[64] = "original_payload";
+    csilk_data_t in = {"text/plain", buf, nullptr, nullptr};
+    csilk_wf_signal_continue(wf, g_exec_id, &in, nullptr);
+    strcpy(buf, "CORRUPTED_DATA!!");
+
+    csilk_io_run(csilk_io_default_loop(), CSILK_IO_RUN_DEFAULT);
+    assert(strcmp(g_continued_val, "original_payload") == 0);
+
+    csilk_wf_free(wf);
+    printf("test_workflow_resume_ttl_and_input_copy: PASS\n");
+}
+
 int
 main()
 {
     test_workflow_persistence();
     test_workflow_resume_hardening();
+    test_workflow_resume_ttl_and_input_copy();
     return 0;
 }
 
