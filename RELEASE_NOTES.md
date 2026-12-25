@@ -1,20 +1,20 @@
 # csilk-ai Release Notes
 
-Per-release notes and the platform capability matrix. CMake project versions
-track these: `v2.1.x` (stable 2.0.0 base) → `v2.2.0` (this file's top
-section).
+Per-release notes and the platform capability matrix. Current CMake project
+versions are `2.1.1` (`v2.1.x`); the `v2.2.0` section below tracks upcoming
+unreleased changes.
 
-## v2.2.0
+## v2.2.0 (Unreleased)
 
 Cross-platform hardening release: Windows/UCRT gains real functionality
-(only the test harness stays POSIX-only), macOS enforces the skill sandbox,
+(POSIX-dependent tests self-skip), macOS enforces the skill sandbox,
 and the embedded HNSW backend becomes a standalone linkable sub-target.
 
 ### Platform capability matrix
 
 | Capability | Linux | macOS | Windows (UCRT/MSYS2) |
 |---|---|---|---|
-| Build & ctest | ✅ build+test+tidy+fuzz+ASan | ✅ build+test | ⚠️ build-only (tests are POSIX-only) |
+| Build & ctest | ✅ build+test+tidy+fuzz+ASan | ✅ build+test | ⚠️ portable tests run via `ctest`; POSIX-dependent tests self-skip |
 | CI jobs | ✅ Linux (3) | ✅ macOS | ✅ Windows |
 | `csilk_vector` embedded HNSW | ✅ | ✅ (NEON kernels) | ✅ (CreateFileMapping mmap) |
 | `csilk_vector::hnsw` sub-target (no CURL) | ✅ | ✅ | ✅ |
@@ -55,8 +55,8 @@ and the embedded HNSW backend becomes a standalone linkable sub-target.
 
 ### Known limitations
 
-- Windows ctest suite is not yet ported (its harness uses `fork(2)` /
-  `sys/wait.h` and a python mock server), so the Windows job builds but
-  skips tests; the stdio-MCP backend itself is functional.
+- Windows POSIX-dependent tests (those requiring `fork(2)` / `sys/wait.h` or a
+  python mock server) currently self-skip, while portable unit tests run via
+  `ctest` in CI; the stdio-MCP backend itself is functional.
 - Skill local execution and the SECCOMP/PID sandbox sub-flags are
   unavailable on Windows (documented refuse-to-run).
