@@ -421,15 +421,31 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
         self._send_json({"model": body.get('model', 'llama3'), "response": "generated", "done": True,
                          "prompt_eval_count": 2, "eval_count": 3})
 
+    # Milvus v2 reports application errors as HTTP 200 + non-zero "code".
+    MILVUS_NOT_FOUND = {"code": 100, "message": "collection not found[collection=missing]"}
+
     def handle_milvus_upsert(self, body):
+        if body.get('collectionName') == 'missing':
+            self._send_json(self.MILVUS_NOT_FOUND)
+            return
         self._send_json({"code": 0, "data": {"insertCount": len(body.get('data', []))}})
 
     def handle_milvus_search(self, body):
+        if body.get('collectionName') == 'missing':
+            self._send_json(self.MILVUS_NOT_FOUND)
+            return
+        # v2 search takes a list of query vectors: {"data": [[f0, f1, ...]]}.
+        queries = body.get('data')
+        if (not isinstance(queries, list) or not queries
+                or not all(isinstance(q, list) for q in queries)):
+            self._send_json({"code": 1100, "message": "invalid parameter: data must be a 2-D array"})
+            return
         limit = int(body.get('limit', 2) or 2)
         data = []
         for i in range(min(limit, 2)):
+            row_id = 448291048291048291 + i if body.get('collectionName') == 'intids' else f"row-{i}"
             data.append({
-                "id": f"row-{i}",
+                "id": row_id,
                 "distance": 0.12 + 0.01 * i,
                 "label": f"label-{i}",
             })

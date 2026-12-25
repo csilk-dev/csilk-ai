@@ -220,7 +220,43 @@ main(void)
         assert(strstr(res.results[0].id, "row-0") != NULL);
         assert(res.results[0].payload != NULL);
         csilk_vector_search_response_free(&res);
+
+        /* Milvus v2 errors arrive as HTTP 200 + non-zero "code": they must
+         * surface as failures with the server message, not empty successes. */
+        assert(csilk_vector_db_upsert(db, "missing", &pt, 1) == -1);
+        csilk_vector_search_response_t miss = {0};
+        assert(csilk_vector_db_search(db, "missing", g_vec, 4, 2, &miss) == -1);
+        assert(miss.error_message != NULL);
+        assert(strstr(miss.error_message, "collection not found") != NULL);
+        assert(miss.count == 0 && miss.results == NULL);
+        csilk_vector_search_response_free(&miss);
+
+        /* 64-bit integer autoIDs must round-trip exactly (no "%g"). */
+        csilk_vector_search_response_t ints = {0};
+        assert(csilk_vector_db_search(db, "intids", g_vec, 4, 2, &ints) == 0);
+        assert(ints.count == 2);
+        assert(strcmp(ints.results[0].id, "448291048291048291") == 0);
+        csilk_vector_search_response_free(&ints);
+
+        /* Missing collection / NULL point fields are rejected locally. */
+        assert(csilk_vector_db_upsert(db, NULL, &pt, 1) == -1);
+        assert(csilk_vector_db_upsert(db, "", &pt, 1) == -1);
+        csilk_vector_point_t no_id = {.id = NULL, .dimension = 4, .vector = g_vec};
+        assert(csilk_vector_db_upsert(db, "docs", &no_id, 1) == -1);
+        csilk_vector_point_t no_vec = {.id = "x", .dimension = 4, .vector = NULL};
+        assert(csilk_vector_db_upsert(db, "docs", &no_vec, 1) == -1);
         csilk_vector_db_free(db);
+
+        /* CR/LF in the API key would inject HTTP headers: init must refuse.
+         * A long (JWT-sized) key must not be truncated or rejected. */
+        assert(csilk_vector_db_new("milvus", get_base_url(), "tok\r\nX-Evil: 1") == NULL);
+        char long_key[1200];
+        memset(long_key, 'k', sizeof(long_key) - 1);
+        long_key[sizeof(long_key) - 1] = '\0';
+        csilk_vector_db_t* jwt = csilk_vector_db_new("milvus", get_base_url(), long_key);
+        assert(jwt != NULL);
+        assert(csilk_vector_db_upsert(jwt, "docs", &pt, 1) == 0);
+        csilk_vector_db_free(jwt);
         printf("  passed\n");
     }
 
@@ -244,6 +280,17 @@ main(void)
         assert(res.count == 2);
         assert(res.results[0].payload != NULL);
         csilk_vector_search_response_free(&res);
+
+        /* The collection is a URL path segment: traversal / query / fragment
+         * metacharacters must be rejected before any request is sent. */
+        assert(csilk_vector_db_upsert(db, "../admin", &pt, 1) == -1);
+        assert(csilk_vector_db_upsert(db, "a/b", &pt, 1) == -1);
+        csilk_vector_search_response_t bad = {0};
+        assert(csilk_vector_db_search(db, "col?x=1", g_vec, 4, 2, &bad) == -1);
+        csilk_vector_search_response_free(&bad);
+        assert(csilk_vector_db_search(db, "col#frag", g_vec, 4, 2, &bad) == -1);
+        csilk_vector_search_response_free(&bad);
+        assert(csilk_vector_db_new("qdrant", get_base_url(), "key\nX: y") == NULL);
         csilk_vector_db_free(db);
         printf("  passed\n");
     }

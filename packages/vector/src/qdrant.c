@@ -6,6 +6,7 @@
 
 #include "csilk/drivers/vector.h"
 #include "common/curl_common.h"
+#include "vector_remote.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,8 +22,9 @@ typedef struct {
  * @brief Initialise a Qdrant driver state from an endpoint and API key.
  *
  * Stores the endpoint and optional API key (deep-copied) and performs
- * one-shot libcurl global init. Returns NULL if no endpoint is supplied or
- * allocation fails.
+ * one-shot libcurl global init. Returns NULL if no endpoint is supplied, the
+ * endpoint/key contain control characters (header injection), or allocation
+ * fails.
  *
  * @param endpoint Base URL of the Qdrant REST API (required).
  * @param api_key  Optional API key sent as the "api-key" header (may be NULL).
@@ -30,16 +32,13 @@ typedef struct {
 static void*
 qdrant_init(const char* endpoint, const char* api_key)
 {
-    if (!endpoint) {
-        return NULL;
-    }
     qdrant_state_t* state = calloc(1, sizeof(qdrant_state_t));
     if (!state) {
         return NULL;
     }
-    state->endpoint = strdup(endpoint);
-    if (api_key) {
-        state->api_key = strdup(api_key);
+    if (_csilk_vr_init_strings(endpoint, api_key, &state->endpoint, &state->api_key) != 0) {
+        free(state);
+        return NULL;
     }
 
     csilk_curl_global_init_once();
@@ -67,14 +66,13 @@ qdrant_free(void* state_ptr)
  *
  * Serialises each point (id, vector, and optional payload) as a JSON entity
  * and PUTs them to /collections/{collection}/points. A NULL API key omits the
- * "api-key" header. Returns 0 on HTTP < 400 success, -1 on transport error or
- * server error.
+ * "api-key" header. Succeeds only on HTTP 2xx.
  *
  * @param state_ptr  Driver state (must be a qdrant_state_t).
- * @param collection Target collection name.
+ * @param collection Target collection name (single safe URL path segment).
  * @param points     Array of vectors to upsert.
  * @param count      Number of points.
- * @return 0 on success, -1 on transport or HTTP error. */
+ * @return 0 on success, -1 on invalid input, transport or HTTP error. */
 static int
 qdrant_upsert(void*                       state_ptr,
               const char*                 collection,
@@ -82,7 +80,8 @@ qdrant_upsert(void*                       state_ptr,
               size_t                      count)
 {
     qdrant_state_t* state = (qdrant_state_t*)state_ptr;
-    if (!state || !state->endpoint) {
+    if (!state || !state->endpoint || !_csilk_vr_collection_ok(collection, true) ||
+        !_csilk_vr_points_ok(points, count)) {
         return -1;
     }
 
@@ -108,26 +107,25 @@ qdrant_upsert(void*                       state_ptr,
         return -1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/collections/%s/points", state->endpoint, collection);
-
-    struct curl_slist* headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    if (state->api_key) {
-        char auth_hdr[256];
-        snprintf(auth_hdr, sizeof(auth_hdr), "api-key: %s", state->api_key);
-        headers = curl_slist_append(headers, auth_hdr);
+    char*              url = _csilk_vr_asprintf("%s/collections/%s/points", state->endpoint, collection);
+    struct curl_slist* headers = _csilk_vr_headers("api-key", state->api_key);
+    if (!url || !headers) {
+        free(url);
+        curl_slist_free_all(headers);
+        free(json_body);
+        return -1;
     }
 
     csilk_curl_buf_t cr = {0};
     long             http_code = 0;
     int              rc = csilk_curl_request_json(
         "PUT", url, headers, json_body, 10000L, 30000L, &cr, &http_code, NULL, 0);
+    free(url);
     free(json_body);
     curl_slist_free_all(headers);
     free(cr.data);
 
-    return (rc == 0 && http_code < 400) ? 0 : -1;
+    return (rc == 0 && _csilk_vr_http_ok(http_code)) ? 0 : -1;
 }
 
 /**
@@ -139,12 +137,12 @@ qdrant_upsert(void*                       state_ptr,
  * JSON). On failure an error message is set.
  *
  * @param state_ptr  Driver state (must be a qdrant_state_t).
- * @param collection Target collection name.
+ * @param collection Target collection name (single safe URL path segment).
  * @param vector     Query vector.
  * @param dimension  Dimensionality of @p vector.
  * @param limit      Maximum number of results.
  * @param[out] res   Response struct to populate.
- * @return 0 on success, -1 on transport/HTTP/parse error. */
+ * @return 0 on success, -1 on invalid input or transport/HTTP/parse error. */
 static int
 qdrant_search(void*                           state_ptr,
               const char*                     collection,
@@ -154,7 +152,8 @@ qdrant_search(void*                           state_ptr,
               csilk_vector_search_response_t* res)
 {
     qdrant_state_t* state = (qdrant_state_t*)state_ptr;
-    if (!state || !state->endpoint) {
+    if (!state || !state->endpoint || !res || !_csilk_vr_collection_ok(collection, true) ||
+        (dimension > 0 && !vector)) {
         return -1;
     }
 
@@ -172,15 +171,15 @@ qdrant_search(void*                           state_ptr,
         return -1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/collections/%s/points/search", state->endpoint, collection);
-
-    struct curl_slist* headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    if (state->api_key) {
-        char auth_hdr[256];
-        snprintf(auth_hdr, sizeof(auth_hdr), "api-key: %s", state->api_key);
-        headers = curl_slist_append(headers, auth_hdr);
+    char* url =
+        _csilk_vr_asprintf("%s/collections/%s/points/search", state->endpoint, collection);
+    struct curl_slist* headers = _csilk_vr_headers("api-key", state->api_key);
+    if (!url || !headers) {
+        free(url);
+        curl_slist_free_all(headers);
+        free(json_body);
+        res->error_message = strdup("out of memory");
+        return -1;
     }
 
     csilk_curl_buf_t cr = {0};
@@ -188,6 +187,7 @@ qdrant_search(void*                           state_ptr,
     char             err_buf[256] = {0};
     int              rc = csilk_curl_request_json(
         "POST", url, headers, json_body, 10000L, 30000L, &cr, &http_code, err_buf, sizeof(err_buf));
+    free(url);
     free(json_body);
     curl_slist_free_all(headers);
 
@@ -197,7 +197,7 @@ qdrant_search(void*                           state_ptr,
         return -1;
     }
 
-    if (http_code >= 400) {
+    if (!_csilk_vr_http_ok(http_code)) {
         res->error_message = cr.data ? strdup(cr.data) : strdup("HTTP error");
         free(cr.data);
         return -1;
@@ -211,10 +211,18 @@ qdrant_search(void*                           state_ptr,
         return -1;
     }
 
+    res->count = 0;
+    res->results = NULL;
     csilk_json_t* result_arr = csilk_json_get(resp, "result");
-    if (csilk_json_is_array(result_arr)) {
-        res->count = csilk_json_array_size(result_arr);
-        res->results = calloc(res->count, sizeof(csilk_vector_search_result_t));
+    size_t        n = csilk_json_is_array(result_arr) ? csilk_json_array_size(result_arr) : 0;
+    if (n > 0) {
+        res->results = calloc(n, sizeof(csilk_vector_search_result_t));
+        if (!res->results) {
+            res->error_message = strdup("out of memory");
+            csilk_json_free(resp);
+            return -1;
+        }
+        res->count = n;
         for (size_t i = 0; i < res->count; i++) {
             csilk_json_t* item = csilk_json_array_get(result_arr, (int)i);
             csilk_json_t* id = csilk_json_get(item, "id");
@@ -237,9 +245,6 @@ qdrant_search(void*                           state_ptr,
                 res->results[i].payload = csilk_json_copy(payload);
             }
         }
-    } else {
-        res->count = 0;
-        res->results = NULL;
     }
 
     csilk_json_free(resp);
@@ -252,8 +257,7 @@ qdrant_search(void*                           state_ptr,
  * Adds the qdrant_driver vtable to the global vector driver registry so it can
  * be selected by name from csilk_vector_db_new().
  *
- * @note Idempotency is not enforced here; registering twice would add a
- *       second entry. */
+ * @note Registration is idempotent: the registry dedupes drivers by name. */
 void
 _csilk_vector_qdrant_init(void)
 {

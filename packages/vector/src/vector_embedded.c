@@ -171,6 +171,11 @@ csilk_vector_db_search(csilk_vector_db_t*              db,
                        int                             limit,
                        csilk_vector_search_response_t* res)
 {
+    /* Always start from a clean response so error paths never leave garbage
+     * pointers for csilk_vector_search_response_free(). */
+    if (res) {
+        memset(res, 0, sizeof(*res));
+    }
     if (!db || !vector || !res || limit <= 0) {
         return -1;
     }
