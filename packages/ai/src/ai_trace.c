@@ -99,6 +99,18 @@ csilk_ai_trace_set_system_prompt(csilk_ai_trace_t* t, const char* prompt)
     t->system_prompt = copy;
 }
 
+#define AI_TRACE_MAX_OUTPUT_BYTES (16U * 1024U * 1024U)
+
+static size_t
+next_pow2_size(size_t v)
+{
+    size_t p = 64U;
+    while (p < v && p <= SIZE_MAX / 2) {
+        p *= 2;
+    }
+    return p < v ? v : p;
+}
+
 void
 csilk_ai_trace_append_output(csilk_ai_trace_t* t, const char* chunk)
 {
@@ -109,19 +121,26 @@ csilk_ai_trace_append_output(csilk_ai_trace_t* t, const char* chunk)
         csilk_ai_trace_record_first_token(t);
     }
     size_t clen = strlen(chunk);
-    size_t olen = t->output_content ? strlen(t->output_content) : 0;
-    if (clen > SIZE_MAX - olen - 1) {
+    size_t olen = (t->output_content && t->accumulated_len >= 0) ? (size_t)t->accumulated_len : 0;
+    if (olen >= AI_TRACE_MAX_OUTPUT_BYTES || clen > AI_TRACE_MAX_OUTPUT_BYTES - olen) {
         return;
     }
-    size_t nlen = olen + clen + 1;
-    char*  buf = realloc(t->output_content, nlen);
-    if (!buf) {
-        return;
+    size_t new_len = olen + clen;
+    size_t need = new_len + 1;
+    /* Grow geometrically via power-of-two capacity steps without changing the
+     * public csilk_ai_trace_t ABI layout. */
+    size_t cur_cap = (t->output_content && olen > 0) ? next_pow2_size(olen + 1) : 0;
+    if (!t->output_content || need > cur_cap) {
+        size_t alloc_cap = next_pow2_size(need);
+        char*  buf = realloc(t->output_content, alloc_cap);
+        if (!buf) {
+            return;
+        }
+        t->output_content = buf;
     }
-    memcpy(buf + olen, chunk, clen);
-    buf[olen + clen] = '\0';
-    t->output_content = buf;
-    t->accumulated_len = (long)nlen;
+    memcpy(t->output_content + olen, chunk, clen);
+    t->output_content[new_len] = '\0';
+    t->accumulated_len = (long)new_len;
 }
 
 void
@@ -235,27 +254,37 @@ csilk_ai_trace_add_tool_span(
     if (!t || !name) {
         return;
     }
+    csilk_json_t* obj = csilk_json_object();
+    if (!obj) {
+        return;
+    }
+    csilk_json_add_string(obj, "name", name);
+    csilk_json_add_number(obj, "latency_ms", (double)latency_ms);
+    csilk_json_add_number(obj, "bytes", (double)bytes);
+    csilk_json_add_number(obj, "ok", ok ? 1.0 : 0.0);
+    char* entry = csilk_json_serialize(obj, NULL);
+    csilk_json_free(obj);
+    if (!entry) {
+        return;
+    }
+
+    size_t entry_len = strlen(entry);
     size_t cur = strlen(t->tool_spans);
-    if (cur + 256 >= sizeof(t->tool_spans)) {
-        return;
-    }
-    static const char span_json[] = "{\"name\":\"%s\",\"latency_ms\":%ld,"
-                                    "\"bytes\":%zu,\"ok\":%d}";
-    char              entry[256];
-    int n = snprintf(entry, sizeof(entry), span_json, name, latency_ms, bytes, ok ? 1 : 0);
-    if (n < 0) {
-        return;
-    }
     const char* sep = (cur <= 2) ? "" : ",";
-    size_t      pos = cur > 0 ? cur - 1 : 0;
-    if (t->tool_spans[pos] == ']') {
-        t->tool_spans[pos] = '\0';
+    size_t sep_len = strlen(sep);
+    /* Write into the trailing ']' position: need cur (minus ']') + sep + entry + ']' + '\0'. */
+    size_t pos = (cur > 0 && t->tool_spans[cur - 1] == ']') ? (cur - 1) : cur;
+    if (pos >= sizeof(t->tool_spans) || sep_len + entry_len + 2 > sizeof(t->tool_spans) - pos) {
+        free(entry);
+        return;
     }
-    snprintf(t->tool_spans + strlen(t->tool_spans),
-             sizeof(t->tool_spans) - strlen(t->tool_spans),
-             "%s%s]",
-             sep,
-             entry);
+    memcpy(t->tool_spans + pos, sep, sep_len);
+    pos += sep_len;
+    memcpy(t->tool_spans + pos, entry, entry_len);
+    pos += entry_len;
+    t->tool_spans[pos++] = ']';
+    t->tool_spans[pos] = '\0';
+    free(entry);
 }
 
 void

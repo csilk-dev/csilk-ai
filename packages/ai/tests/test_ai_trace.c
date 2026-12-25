@@ -252,6 +252,33 @@ test_trace_finish_and_to_json(void)
     free(t_err);
 }
 
+static void
+test_trace_escaping_and_length(void)
+{
+    csilk_ai_trace_t* t = csilk_ai_trace_new(1, 1);
+    assert(t != NULL);
+    csilk_ai_trace_append_output(t, "abc");
+    csilk_ai_trace_append_output(t, "defg");
+    assert(t->accumulated_len == (long)strlen(t->output_content));
+    assert(t->accumulated_len == 7);
+
+    /* Special characters and long names must produce valid JSON without truncation */
+    csilk_ai_trace_add_tool_span(t, "tool\"with\\escape", 12, 34, 1);
+    char long_name[300];
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    csilk_ai_trace_add_tool_span(t, long_name, 5, 6, 0);
+
+    csilk_json_t* parsed = csilk_ai_trace_to_json(t);
+    assert(parsed != NULL);
+    csilk_json_t* spans = csilk_json_get(parsed, "tool_spans");
+    assert(spans != NULL && csilk_json_is_array(spans));
+    assert(csilk_json_array_size(spans) == 2);
+    csilk_json_free(parsed);
+    csilk_ai_trace_free(t);
+    free(t);
+}
+
 int
 main(void)
 {
@@ -262,6 +289,7 @@ main(void)
     test_trace_tokens_and_cost_calculation();
     test_trace_tool_spans();
     test_trace_finish_and_to_json();
+    test_trace_escaping_and_length();
     printf("test_ai_trace: ALL PASSED\n");
     return 0;
 }

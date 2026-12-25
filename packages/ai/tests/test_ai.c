@@ -5,6 +5,7 @@
 
 #include "csilk/csilk.h"
 #include "csilk/drivers/ai.h"
+#include "csilk/drivers/ai/tool_registry.h"
 
 void
 test_ai_init()
@@ -155,12 +156,62 @@ test_ai_guards_and_async_deepcopy(void)
     printf("AI guards and async deep-copy test passed\n");
 }
 
+static char*
+dummy_tool_fn(const char* args_json, void* user_data)
+{
+    (void)user_data;
+    return strdup(args_json ? args_json : "{}");
+}
+
+static void
+test_tool_registry_and_context_hardening(void)
+{
+    csilk_ai_tool_registry_t* reg = csilk_ai_tool_registry_new();
+    assert(reg != nullptr);
+    /* Invalid or non-object schema must be rejected */
+    assert(csilk_ai_tool_registry_register(reg, "bad1", "d", "{bad", dummy_tool_fn, NULL) == -1);
+    assert(csilk_ai_tool_registry_register(reg, "bad2", "d", "[]", dummy_tool_fn, NULL) == -1);
+    assert(csilk_ai_tool_registry_register(
+               reg, "ok", "d", "{\"type\":\"object\",\"required\":[\"a\\\"b\"]}", dummy_tool_fn,
+               NULL) == 0);
+
+    /* Non-object args must be rejected */
+    char* r1 = csilk_ai_tool_dispatch(reg, "ok", "[]");
+    assert(r1 && strstr(r1, "invalid JSON arguments") != NULL);
+    free(r1);
+    char* r2 = csilk_ai_tool_dispatch(reg, "ok", "null");
+    assert(r2 && strstr(r2, "invalid JSON arguments") != NULL);
+    free(r2);
+
+    /* Missing required parameter containing quotes must stay valid JSON */
+    char*         r3 = csilk_ai_tool_dispatch(reg, "ok", "{}");
+    csilk_json_t* j3 = csilk_json_parse(r3);
+    assert(j3 != nullptr && csilk_json_get(j3, "error") != nullptr);
+    csilk_json_free(j3);
+    free(r3);
+    csilk_ai_tool_registry_free(reg);
+
+    /* Sliding window must evict assistant(tool_calls)+tool pairs atomically */
+    csilk_ai_context_t* ctx = csilk_ai_context_new(3);
+    assert(ctx != nullptr);
+    csilk_ai_tool_call_t     tc = {.id = "c1", .name = "fn", .arguments = "{}"};
+    csilk_ai_chat_response_t resp = {.content = "", .tool_calls = &tc, .tool_call_count = 1};
+    csilk_ai_context_add_tool_result(ctx, &resp);
+    csilk_ai_context_add(ctx, "user", "next");
+    csilk_ai_context_add(ctx, "assistant", "reply");
+    assert(ctx->count <= 3);
+    assert(ctx->count == 0 || strcmp(ctx->messages[0].role, "tool") != 0);
+    csilk_ai_context_free(ctx);
+    printf("Tool registry and context hardening test passed\n");
+}
+
 int
 main()
 {
     test_ai_init();
     test_ai_invalid_driver();
     test_ai_guards_and_async_deepcopy();
+    test_tool_registry_and_context_hardening();
     printf("test_ai: ALL PASSED\n");
     return 0;
 }
