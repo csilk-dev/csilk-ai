@@ -53,6 +53,8 @@ worker_cb(csilk_io_work_t* req)
  *
  * @param handle The timer handle.
  */
+static void on_node_timeout(csilk_io_timer_t* handle);
+
 static void
 on_retry_timer(csilk_io_timer_t* handle)
 {
@@ -66,6 +68,9 @@ on_retry_timer(csilk_io_timer_t* handle)
                 work->node->id,
                 work->retry_count,
                 work->node->max_retries);
+    if (work->node->timeout_ms > 0) {
+        csilk_io_timer_start(&work->node_timer, on_node_timeout, work->node->timeout_ms, 0);
+    }
     atomic_fetch_add(&wf->pending_workers, 1);
     csilk_io_queue_work(wf->loop, &work->req, worker_cb, after_worker_cb);
 }
@@ -190,6 +195,7 @@ after_worker_cb(csilk_io_work_t* req, int status)
     // Handle Retries before error logic
     if (output == NULL && work->retry_count < node->max_retries && !atomic_load(&wf->destroying)) {
         work->retry_count++;
+        work->is_timed_out = 0;
         CSILK_LOG_W(
             "[Workflow] Node '%s' failed, scheduled retry in %dms", node->id, node->retry_delay_ms);
 
@@ -203,6 +209,14 @@ after_worker_cb(csilk_io_work_t* req, int status)
             atomic_fetch_sub(&wf->pending_completions, 1);
             return; // Wait for timer
         } else {
+            if (node->timeout_ms > 0) {
+                if (!work->timer_initialized) {
+                    csilk_io_timer_init(wf->loop, &work->node_timer);
+                    work->node_timer.data = work;
+                    work->timer_initialized = 1;
+                }
+                csilk_io_timer_start(&work->node_timer, on_node_timeout, node->timeout_ms, 0);
+            }
             atomic_fetch_add(&wf->pending_workers, 1);
             csilk_io_queue_work(wf->loop, &work->req, worker_cb, after_worker_cb);
             atomic_fetch_sub(&wf->pending_completions, 1);
@@ -218,7 +232,8 @@ after_worker_cb(csilk_io_work_t* req, int status)
         if (schema && data) {
             csilk_json_t* required = csilk_json_get(schema, "required");
             if (csilk_json_is_array(required)) {
-                for (int i = 0; i < csilk_json_array_size(required); i++) {
+                size_t req_count = (size_t)csilk_json_array_size(required);
+                for (size_t i = 0; i < req_count; i++) {
                     csilk_json_t* field = csilk_json_array_get(required, i);
                     if (csilk_json_is_string(field) &&
                         !csilk_json_get(data, csilk_json_string_value(field))) {
@@ -241,6 +256,7 @@ after_worker_cb(csilk_io_work_t* req, int status)
     csilk_mutex_lock(&ctx->mutex);
 
     ctx->node_outputs[node->index] = output;
+    _wf_ctx_track_owned_output(ctx, output);
     if (output && output->meta) {
         csilk_ai_meta_t* am = (csilk_ai_meta_t*)output->meta;
         ctx->total_tokens += am->prompt_tokens + am->completion_tokens;
@@ -340,7 +356,10 @@ after_worker_cb(csilk_io_work_t* req, int status)
                 csilk_mutex_lock(&ctx->mutex);
                 if (ctx->total_executions < MAX_WORKFLOW_STEPS) {
                     ctx->node_input_counts[target->index]++;
-                    int threshold = target->incoming_count == 0 ? 1 : target->incoming_count;
+                    int threshold =
+                        (target->join_policy == CSILK_WF_JOIN_OR || target->incoming_count == 0)
+                            ? 1
+                            : target->incoming_count;
 
                     CSILK_LOG_D("[Workflow] Node '%s' input count: %d/%d",
                                 target->id,

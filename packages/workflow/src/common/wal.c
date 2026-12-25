@@ -494,8 +494,12 @@ wal_async_thread_fn(void* arg)
                         break;
                     }
                 }
-                if (!seen && sync_fd_count < sizeof(sync_fds) / sizeof(sync_fds[0])) {
-                    sync_fds[sync_fd_count++] = task->fd;
+                if (!seen) {
+                    if (sync_fd_count < sizeof(sync_fds) / sizeof(sync_fds[0])) {
+                        sync_fds[sync_fd_count++] = task->fd;
+                    } else {
+                        (void)_csilk_wf_wal_fsync_fd(task->fd);
+                    }
                 }
             }
 
@@ -592,9 +596,13 @@ wal_async_enqueue_common(
         return -1;
     }
     if (!writer->thread_started) {
-        if (csilk_thread_create(&writer->thread, wal_async_thread_fn, writer) == 0) {
-            writer->thread_started = 1;
+        if (csilk_thread_create(&writer->thread, wal_async_thread_fn, writer) != 0) {
+            csilk_mutex_unlock(&writer->mutex);
+            free(task->path);
+            free(task);
+            return -1;
         }
+        writer->thread_started = 1;
     }
     if (writer->tail) {
         writer->tail->next = task;

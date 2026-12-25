@@ -230,9 +230,40 @@ _wf_find_active_ctx(csilk_wf_t* wf, const char* exec_id)
  *
  * @param ctx The workflow execution context to destroy.
  */
+CSILK_INTERNAL void
+_wf_ctx_track_owned_output(csilk_wf_ctx_t* ctx, csilk_data_t* data)
+{
+    if (!ctx || !data || !data->free_fn || !data->value) {
+        return;
+    }
+    for (size_t i = 0; i < ctx->owned_output_count; i++) {
+        if (ctx->owned_outputs[i] == data) {
+            return;
+        }
+    }
+    if (ctx->owned_output_count >= ctx->owned_output_cap) {
+        size_t         new_cap = ctx->owned_output_cap == 0 ? 8 : ctx->owned_output_cap * 2;
+        csilk_data_t** grown = realloc(ctx->owned_outputs, sizeof(csilk_data_t*) * new_cap);
+        if (!grown) {
+            return;
+        }
+        ctx->owned_outputs = grown;
+        ctx->owned_output_cap = new_cap;
+    }
+    ctx->owned_outputs[ctx->owned_output_count++] = data;
+}
+
 static void
 cleanup_ctx_now(csilk_wf_ctx_t* ctx)
 {
+    for (size_t i = 0; i < ctx->owned_output_count; i++) {
+        csilk_data_t* d = ctx->owned_outputs[i];
+        if (d && d->free_fn && d->value) {
+            d->free_fn(d->value);
+            d->value = NULL;
+        }
+    }
+    free(ctx->owned_outputs);
     csilk_mutex_destroy(&ctx->mutex);
     csilk_mutex_destroy(&ctx->arena_mutex);
     csilk_mutex_destroy(&ctx->trace_mutex);

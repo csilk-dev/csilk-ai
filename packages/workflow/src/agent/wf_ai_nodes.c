@@ -25,11 +25,11 @@ apply_filter(csilk_wf_ctx_t* ctx, const char* filter, char* val)
 
     if (strcmp(filter, "upper") == 0) {
         for (int i = 0; val[i]; i++) {
-            val[i] = toupper(val[i]);
+            val[i] = (char)toupper((unsigned char)val[i]);
         }
     } else if (strcmp(filter, "lower") == 0) {
         for (int i = 0; val[i]; i++) {
-            val[i] = tolower(val[i]);
+            val[i] = (char)tolower((unsigned char)val[i]);
         }
     } else if (strcmp(filter, "trim") == 0) {
         size_t vlen = strlen(val);
@@ -328,6 +328,7 @@ ai_config_free(void* ptr)
     free((void*)c->model);
     free((void*)c->system_msg);
     free((void*)c->prompt);
+    free((void*)c->driver);
     free(c);
 }
 
@@ -445,7 +446,7 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
         msg_count++;
     }
     msgs[msg_count].role = "user";
-    msgs[msg_count].content = strdup(prompt);
+    msgs[msg_count].content = strdup(prompt ? prompt : "");
     msg_count++;
     csilk_data_t* out = NULL;
     int           iterations = 0;
@@ -500,15 +501,18 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
         if (res.tool_call_count > 0) {
             if (msg_count + res.tool_call_count + 1 >= msg_capacity) {
                 size_t old_capacity = msg_capacity;
-                msg_capacity += res.tool_call_count + 16;
+                size_t new_capacity = msg_capacity + res.tool_call_count + 16;
                 csilk_ai_message_t* new_msgs =
-                    realloc(msgs, sizeof(csilk_ai_message_t) * msg_capacity);
-                if (new_msgs) {
-                    memset(new_msgs + old_capacity,
-                           0,
-                           sizeof(csilk_ai_message_t) * (msg_capacity - old_capacity));
-                    msgs = new_msgs;
+                    realloc(msgs, sizeof(csilk_ai_message_t) * new_capacity);
+                if (!new_msgs) {
+                    csilk_ai_chat_response_free(&res);
+                    break;
                 }
+                memset(new_msgs + old_capacity,
+                       0,
+                       sizeof(csilk_ai_message_t) * (new_capacity - old_capacity));
+                msgs = new_msgs;
+                msg_capacity = new_capacity;
             }
             memset(&msgs[msg_count], 0, sizeof(csilk_ai_message_t));
             msgs[msg_count].role = "assistant";
@@ -581,6 +585,7 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
 
             for (size_t i = 0; i < res.tool_call_count; i++) {
                 memset(&msgs[msg_count], 0, sizeof(csilk_ai_message_t));
+                msgs[msg_count].role = "tool";
                 char* res_str = (sws && sws[i].result) ? sws[i].result : NULL;
                 msgs[msg_count].content = strdup(res_str ? res_str : "{}");
                 free(res_str);
@@ -748,15 +753,24 @@ vector_search_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_
 csilk_wf_node_t*
 csilk_wf_add_ai(csilk_wf_t* wf, const char* id, const csilk_ai_config_t* config)
 {
+    if (!wf || !id || !config) {
+        return NULL;
+    }
     csilk_ai_config_t* copy = malloc(sizeof(csilk_ai_config_t));
+    if (!copy) {
+        return NULL;
+    }
     memcpy(copy, config, sizeof(csilk_ai_config_t));
     copy->model = config->model ? strdup(config->model) : NULL;
     copy->system_msg = config->system_msg ? strdup(config->system_msg) : NULL;
     copy->prompt = config->prompt ? strdup(config->prompt) : NULL;
+    copy->driver = config->driver ? strdup(config->driver) : NULL;
     csilk_wf_node_t* node = csilk_wf_add(wf, id, ai_node_handler, copy);
-    if (node) {
-        node->user_data_free = ai_config_free;
+    if (!node) {
+        ai_config_free(copy);
+        return NULL;
     }
+    node->user_data_free = ai_config_free;
     return node;
 }
 
@@ -777,16 +791,24 @@ csilk_wf_add_vector_search(csilk_wf_t*                         wf,
                            const char*                         id,
                            const csilk_vector_search_config_t* config)
 {
+    if (!wf || !id || !config) {
+        return NULL;
+    }
     csilk_vector_search_config_t* copy = malloc(sizeof(csilk_vector_search_config_t));
+    if (!copy) {
+        return NULL;
+    }
     memcpy(copy, config, sizeof(csilk_vector_search_config_t));
     copy->embedding_model = config->embedding_model ? strdup(config->embedding_model) : NULL;
     copy->collection = config->collection ? strdup(config->collection) : NULL;
     copy->input_template = config->input_template ? strdup(config->input_template) : NULL;
 
     csilk_wf_node_t* node = csilk_wf_add(wf, id, vector_search_node_handler, copy);
-    if (node) {
-        node->user_data_free = vector_search_config_free;
+    if (!node) {
+        vector_search_config_free(copy);
+        return NULL;
     }
+    node->user_data_free = vector_search_config_free;
     return node;
 }
 
@@ -805,6 +827,25 @@ wf_resolver_ai(csilk_wf_t* wf, const char* id, csilk_json_t* config_json)
     aic.model = _csilk_wf_json_get_str_or(config_json, "model", NULL);
     aic.prompt = _csilk_wf_json_get_str_or(config_json, "prompt", NULL);
     aic.system_msg = _csilk_wf_json_get_str_or(config_json, "system_msg", "system_prompt");
+    aic.driver = _csilk_wf_json_get_str_or(config_json, "driver", NULL);
+    if (config_json && csilk_json_is_object(config_json)) {
+        csilk_json_t* j_temp = csilk_json_get(config_json, "temperature");
+        if (j_temp && csilk_json_is_number(j_temp)) {
+            aic.temperature = csilk_json_number_value(j_temp);
+        }
+        csilk_json_t* j_max_tok = csilk_json_get(config_json, "max_tokens");
+        if (j_max_tok && csilk_json_is_number(j_max_tok)) {
+            aic.max_tokens = csilk_json_int_value(j_max_tok);
+        }
+        csilk_json_t* j_stream = csilk_json_get(config_json, "stream");
+        if (j_stream && csilk_json_is_bool(j_stream)) {
+            aic.stream = csilk_json_bool_value(j_stream) ? 1 : 0;
+        }
+        csilk_json_t* j_hist = csilk_json_get(config_json, "max_history_messages");
+        if (j_hist && csilk_json_is_number(j_hist)) {
+            aic.max_history_messages = csilk_json_int_value(j_hist);
+        }
+    }
     return csilk_wf_add_ai(wf, id, &aic);
 }
 
@@ -814,6 +855,21 @@ wf_resolver_agent_react(csilk_wf_t* wf, const char* id, csilk_json_t* config_jso
     csilk_agent_react_config_t rcfg = {0};
     rcfg.model = _csilk_wf_json_get_str_or(config_json, "model", NULL);
     rcfg.system_prompt = _csilk_wf_json_get_str_or(config_json, "system_prompt", "system_msg");
+    rcfg.prompt = _csilk_wf_json_get_str_or(config_json, "prompt", NULL);
+    if (config_json && csilk_json_is_object(config_json)) {
+        csilk_json_t* j_temp = csilk_json_get(config_json, "temperature");
+        if (j_temp && csilk_json_is_number(j_temp)) {
+            rcfg.temperature = csilk_json_number_value(j_temp);
+        }
+        csilk_json_t* j_max_tok = csilk_json_get(config_json, "max_tokens");
+        if (j_max_tok && csilk_json_is_number(j_max_tok)) {
+            rcfg.max_tokens = csilk_json_int_value(j_max_tok);
+        }
+        csilk_json_t* j_max_iter = csilk_json_get(config_json, "max_iterations");
+        if (j_max_iter && csilk_json_is_number(j_max_iter)) {
+            rcfg.max_iterations = csilk_json_int_value(j_max_iter);
+        }
+    }
     return csilk_wf_add_agent_react(wf, id, &rcfg);
 }
 

@@ -111,7 +111,9 @@ agent_react_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_da
         free(discovered);
 
         if (reg) {
-            csilk_ai_t* ai = csilk_ai_new("openai", NULL, NULL);
+            const char* api_key = getenv("AGENT_API_KEY");
+            csilk_ai_t* ai = api_key ? csilk_ai_new("openai", api_key, getenv("AGENT_API_BASE"))
+                                     : NULL;
             if (ai) {
                 char* final_text = NULL;
                 int   max_iter = config->max_iterations > 0 ? config->max_iterations : 10;
@@ -172,15 +174,20 @@ csilk_wf_add_agent_react(csilk_wf_t* wf, const char* id, const csilk_agent_react
         return NULL;
     }
     csilk_agent_react_config_t* copy = malloc(sizeof(csilk_agent_react_config_t));
+    if (!copy) {
+        return NULL;
+    }
     memcpy(copy, config, sizeof(csilk_agent_react_config_t));
     copy->model = config->model ? strdup(config->model) : NULL;
     copy->system_prompt = config->system_prompt ? strdup(config->system_prompt) : NULL;
     copy->prompt = config->prompt ? strdup(config->prompt) : NULL;
 
     csilk_wf_node_t* node = csilk_wf_add(wf, id, agent_react_node_handler, copy);
-    if (node) {
-        node->user_data_free = agent_react_config_free;
+    if (!node) {
+        agent_react_config_free(copy);
+        return NULL;
     }
+    node->user_data_free = agent_react_config_free;
     return node;
 }
 
@@ -209,40 +216,61 @@ agent_reflexion_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* use
     int           reflection_count = 0;
     csilk_data_t* current_output = NULL;
 
+    char* prev_output_copy = NULL;
     while (reflection_count < max_reflections) {
         reflection_count++;
+        const char* base_prompt = config->prompt ? config->prompt : "{{node.value}}";
+        char*       iter_prompt = NULL;
+        if (reflection_count > 1) {
+            const char* fb = csilk_wf_ctx_get_memory(ctx, "reflexion_feedback");
+            if (fb && fb[0]) {
+                size_t pcap =
+                    strlen(base_prompt) + strlen(prev_output_copy ? prev_output_copy : "") +
+                    strlen(fb) + 96;
+                iter_prompt = malloc(pcap);
+                if (iter_prompt) {
+                    snprintf(iter_prompt,
+                             pcap,
+                             "%s\n\nPrevious attempt:\n%s\n\nFeedback to address:\n%s",
+                             base_prompt,
+                             prev_output_copy ? prev_output_copy : "",
+                             fb);
+                }
+            }
+        }
         csilk_ai_config_t ai_cfg = {
             .model = config->model ? config->model : "gpt-3.5-turbo",
             .system_msg = "You are an AI Agent with Reflexion and Self-Correction capability.",
-            .prompt = config->prompt ? config->prompt : "{{node.value}}",
+            .prompt = iter_prompt ? iter_prompt : base_prompt,
             .temperature = 0.7,
             .max_tokens = 1024,
             .stream = 0,
             .max_history_messages = 10};
         current_output = ai_node_handler(ctx, input, &ai_cfg);
+        free(iter_prompt);
         if (!current_output || !current_output->value) {
             break;
         }
+        free(prev_output_copy);
+        prev_output_copy = strdup((const char*)current_output->value);
 
         if (config->eval_fn) {
             char* feedback = NULL;
             int   pass = config->eval_fn(
                 (const char*)current_output->value, &feedback, config->eval_user_data);
             if (pass) {
-                if (feedback) {
-                    free(feedback);
-                }
+                free(feedback);
                 break;
-            } else {
-                if (feedback) {
-                    csilk_wf_ctx_set_memory(ctx, "reflexion_feedback", feedback);
-                    free(feedback);
-                }
+            }
+            if (feedback) {
+                csilk_wf_ctx_set_memory(ctx, "reflexion_feedback", feedback);
+                free(feedback);
             }
         } else {
             break;
         }
     }
+    free(prev_output_copy);
     return current_output;
 }
 
@@ -268,14 +296,19 @@ csilk_wf_add_agent_reflexion(csilk_wf_t*                           wf,
         return NULL;
     }
     csilk_agent_reflexion_config_t* copy = malloc(sizeof(csilk_agent_reflexion_config_t));
+    if (!copy) {
+        return NULL;
+    }
     memcpy(copy, config, sizeof(csilk_agent_reflexion_config_t));
     copy->model = config->model ? strdup(config->model) : NULL;
     copy->prompt = config->prompt ? strdup(config->prompt) : NULL;
 
     csilk_wf_node_t* node = csilk_wf_add(wf, id, agent_reflexion_node_handler, copy);
-    if (node) {
-        node->user_data_free = agent_reflexion_config_free;
+    if (!node) {
+        agent_reflexion_config_free(copy);
+        return NULL;
     }
+    node->user_data_free = agent_reflexion_config_free;
     return node;
 }
 
@@ -351,14 +384,19 @@ csilk_wf_add_agent_worker(
         return NULL;
     }
     worker_config_t* wc = malloc(sizeof(worker_config_t));
+    if (!wc) {
+        return NULL;
+    }
     wc->topic = strdup(topic);
     wc->handler = handler;
     wc->user_data = user_data;
 
     csilk_wf_node_t* node = csilk_wf_add(wf, id, agent_worker_node_handler, wc);
-    if (node) {
-        node->user_data_free = worker_config_free;
+    if (!node) {
+        worker_config_free(wc);
+        return NULL;
     }
+    node->user_data_free = worker_config_free;
     return node;
 }
 
@@ -405,6 +443,7 @@ agent_hitl_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_dat
             csilk_wf_ctx_set_memory(ctx, "hitl_status", "approved");
         } else {
             csilk_wf_ctx_set_memory(ctx, "hitl_status", "rejected");
+            return NULL;
         }
     }
     return output;
@@ -430,14 +469,19 @@ csilk_wf_add_agent_hitl(csilk_wf_t* wf, const char* id, const csilk_agent_hitl_c
         return NULL;
     }
     csilk_agent_hitl_config_t* copy = malloc(sizeof(csilk_agent_hitl_config_t));
+    if (!copy) {
+        return NULL;
+    }
     memcpy(copy, config, sizeof(csilk_agent_hitl_config_t));
     copy->model = config->model ? strdup(config->model) : NULL;
     copy->prompt = config->prompt ? strdup(config->prompt) : NULL;
 
     csilk_wf_node_t* node = csilk_wf_add(wf, id, agent_hitl_node_handler, copy);
-    if (node) {
-        node->user_data_free = agent_hitl_config_free;
-        csilk_wf_node_set_interactive(node, 1);
+    if (!node) {
+        agent_hitl_config_free(copy);
+        return NULL;
     }
+    node->user_data_free = agent_hitl_config_free;
+    csilk_wf_node_set_interactive(node, 1);
     return node;
 }

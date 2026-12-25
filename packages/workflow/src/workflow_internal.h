@@ -145,6 +145,9 @@ struct csilk_wf_ctx_s {
     csilk_arena_t*       arena;
     csilk_mutex_t        arena_mutex;
     csilk_data_t**       node_outputs;
+    csilk_data_t**       owned_outputs;
+    size_t               owned_output_count;
+    size_t               owned_output_cap;
     char                 exec_id[CSILK_UUID_BUF_SIZE];
     char*                wal_path;
     csilk_wf_trace_t*    trace;
@@ -185,6 +188,7 @@ _wf_execute_node(csilk_wf_ctx_t* ctx, csilk_wf_node_t* node, csilk_data_t* input
 CSILK_INTERNAL void
 _wf_complete_ctx(csilk_wf_ctx_t* ctx, csilk_data_t* output, int was_terminated);
 CSILK_INTERNAL void            register_active_ctx(csilk_wf_t* wf, csilk_wf_ctx_t* ctx);
+CSILK_INTERNAL void            _wf_ctx_track_owned_output(csilk_wf_ctx_t* ctx, csilk_data_t* data);
 CSILK_INTERNAL void            _wf_cleanup_ctx(csilk_wf_ctx_t* ctx);
 CSILK_INTERNAL csilk_wf_ctx_t* _wf_find_active_ctx(csilk_wf_t* wf, const char* exec_id);
 CSILK_INTERNAL const char* _wf_run_ext_internal(csilk_wf_t*   wf,

@@ -187,6 +187,32 @@ test_yaml_loader(void)
     /* Missing file -> NULL (parse_yaml_file fopen failure branch). */
     assert(csilk_wf_load_yaml("definitely_not_there_xyz.yaml") == nullptr);
 
+    /* Numeric scalar (budget.max_tokens) and malformed YAML returning NULL. */
+    const char* num_path = "test_wf_loader_num.yaml";
+    f = fopen(num_path, "w");
+    assert(f != nullptr);
+    fprintf(f,
+            "name: NumWF\n"
+            "budget:\n"
+            "  max_tokens: 4096\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    handler: echo\n");
+    fclose(f);
+    wf = csilk_wf_load_yaml(num_path);
+    assert(wf != nullptr);
+    assert(csilk_wf_get_node(wf, "s1") != nullptr);
+    csilk_wf_free(wf);
+    remove(num_path);
+
+    const char* bad_path = "test_wf_loader_bad.yaml";
+    f = fopen(bad_path, "w");
+    assert(f != nullptr);
+    fprintf(f, "name: Broken\nsteps: [unclosed\n");
+    fclose(f);
+    assert(csilk_wf_load_yaml(bad_path) == nullptr);
+    remove(bad_path);
+
     printf("  passed\n");
 }
 

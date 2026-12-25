@@ -54,7 +54,27 @@ wf_wal_replay_record(int fd, uint64_t offset, uint64_t* next_offset, void* user_
     }
 
     switch (header.type) {
+    case WF_EV_START:
+        if (payload && header.payload_len > 0) {
+            char*  node_id = payload;
+            size_t nid_len = strlen(node_id);
+            if (nid_len + 1 < header.payload_len) {
+                char*  data_type = node_id + nid_len + 1;
+                size_t dtype_len = strlen(data_type);
+                if (nid_len + 1 + dtype_len + 1 < header.payload_len) {
+                    char* data_val = data_type + dtype_len + 1;
+                    if (data_type[0] || data_val[0]) {
+                        st->ctx->initial_input = csilk_wf_data_new(
+                            st->ctx, data_type, csilk_wf_strdup(st->ctx, data_val));
+                    }
+                }
+            }
+        }
+        break;
     case WF_EV_NODE_START:
+        st->ctx->is_paused = 0;
+        free(st->paused_node_id);
+        st->paused_node_id = NULL;
         if (payload && st->node_started) {
             for (size_t i = 0; i < st->ncnt; i++) {
                 if (strcmp(st->wf->nodes[i]->id, payload) == 0) {
@@ -65,6 +85,9 @@ wf_wal_replay_record(int fd, uint64_t offset, uint64_t* next_offset, void* user_
         }
         break;
     case WF_EV_NODE_FINISH:
+        st->ctx->is_paused = 0;
+        free(st->paused_node_id);
+        st->paused_node_id = NULL;
         if (payload) {
             char*  node_id = payload;
             size_t nid_len = strlen(node_id);
@@ -82,7 +105,10 @@ wf_wal_replay_record(int fd, uint64_t offset, uint64_t* next_offset, void* user_
                                 st->ctx, data_type, csilk_wf_strdup(st->ctx, data_val));
                             csilk_wf_node_t* n = st->wf->nodes[i];
                             for (size_t j = 0; j < n->edge_count; j++) {
-                                st->ctx->node_input_counts[n->edges[j].target->index]++;
+                                if (n->edges[j].condition == NULL ||
+                                    strcmp(data_type, n->edges[j].condition) == 0) {
+                                    st->ctx->node_input_counts[n->edges[j].target->index]++;
+                                }
                             }
                             break;
                         }
@@ -218,30 +244,62 @@ csilk_wf_resume(csilk_wf_t* wf, const char* exec_id, void (*callback)(csilk_data
         if (n_limit > ncnt) {
             n_limit = ncnt;
         }
+        int any_started_or_finished = 0;
         for (size_t i = 0; i < n_limit; i++) {
-            csilk_wf_node_t* n = wf->nodes[i];
-            int              trigger = 0;
-            csilk_data_t*    trigger_input = ctx->initial_input;
-            if (node_started[i] && !node_finished[i]) {
-                trigger = 1;
-            } else if (!node_started[i]) {
-                int threshold = n->incoming_count == 0 ? 1 : n->incoming_count;
-                if (ctx->node_input_counts[n->index] >= threshold) {
-                    trigger = 1;
+            if (node_started[i] || node_finished[i]) {
+                any_started_or_finished = 1;
+                break;
+            }
+        }
+        int triggered_any = 0;
+        if (!any_started_or_finished) {
+            for (size_t i = 0; i < n_limit; i++) {
+                if (wf->nodes[i]->is_entry) {
+                    _wf_execute_node(ctx, wf->nodes[i], ctx->initial_input);
+                    triggered_any = 1;
                 }
             }
-            if (trigger) {
-                for (size_t j = 0; j < n_limit; j++) {
-                    csilk_wf_node_t* p = wf->nodes[j];
-                    for (size_t k = 0; k < p->edge_count; k++) {
-                        if (p->edges[k].target == n && node_finished[j]) {
-                            trigger_input = ctx->node_outputs[j];
-                            break;
-                        }
+            if (!triggered_any) {
+                for (size_t i = 0; i < n_limit; i++) {
+                    if (wf->nodes[i]->incoming_count == 0) {
+                        _wf_execute_node(ctx, wf->nodes[i], ctx->initial_input);
+                        triggered_any = 1;
+                        break;
                     }
                 }
-                _wf_execute_node(ctx, n, trigger_input);
             }
+        } else {
+            for (size_t i = 0; i < n_limit; i++) {
+                csilk_wf_node_t* n = wf->nodes[i];
+                int              trigger = 0;
+                csilk_data_t*    trigger_input = ctx->initial_input;
+                if (node_started[i] && !node_finished[i]) {
+                    trigger = 1;
+                } else if (!node_started[i]) {
+                    int threshold = (n->join_policy == CSILK_WF_JOIN_OR || n->incoming_count == 0)
+                                        ? 1
+                                        : n->incoming_count;
+                    if (ctx->node_input_counts[n->index] >= threshold) {
+                        trigger = 1;
+                    }
+                }
+                if (trigger) {
+                    for (size_t j = 0; j < n_limit; j++) {
+                        csilk_wf_node_t* p = wf->nodes[j];
+                        for (size_t k = 0; k < p->edge_count; k++) {
+                            if (p->edges[k].target == n && node_finished[j]) {
+                                trigger_input = ctx->node_outputs[j];
+                                break;
+                            }
+                        }
+                    }
+                    _wf_execute_node(ctx, n, trigger_input);
+                    triggered_any = 1;
+                }
+            }
+        }
+        if (!triggered_any) {
+            _wf_cleanup_ctx(ctx);
         }
     }
     free(node_started);
@@ -288,6 +346,15 @@ csilk_wf_signal_continue(csilk_wf_t*   wf,
         return;
     }
 
+    if (st.wf_ended) {
+        if (callback) {
+            callback(NULL);
+        }
+        free(st.paused_node_id);
+        _wf_cleanup_ctx(ctx);
+        return;
+    }
+
     if (st.paused_node_id) {
         csilk_wf_node_t* n = csilk_wf_get_node(wf, st.paused_node_id);
         if (n) {
@@ -300,6 +367,8 @@ csilk_wf_signal_continue(csilk_wf_t*   wf,
             }
             ctx->node_approved[n->index] = 1;
             _wf_execute_node(ctx, n, input_copy);
+        } else {
+            _wf_cleanup_ctx(ctx);
         }
         free(st.paused_node_id);
     } else {

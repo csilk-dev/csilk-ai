@@ -435,11 +435,27 @@ class OpenAIMockHandler(BaseHTTPRequestHandler):
             })
         self._send_json({"code": 0, "data": data})
 
+    qdrant_points = []
+
     def handle_qdrant_upsert(self, body):
-        self._send_json({"result": {"status": "completed", "result": {"points_count": len(body.get('points', []))}}})
+        points = body.get('points', [])
+        for pt in points:
+            if isinstance(pt, dict):
+                self.__class__.qdrant_points.append(pt)
+        self._send_json({"result": {"status": "completed", "result": {"points_count": len(points)}}})
 
     def handle_qdrant_search(self, body):
         limit = int(body.get('limit', 2) or 2)
+        if self.__class__.qdrant_points:
+            result = []
+            for idx, pt in enumerate(self.__class__.qdrant_points[:limit]):
+                result.append({
+                    "id": pt.get("id", idx),
+                    "score": 0.9 - 0.1 * idx,
+                    "payload": pt.get("payload", {}),
+                })
+            self._send_json({"result": result})
+            return
         result = []
         for i in range(min(limit, 2)):
             result.append({

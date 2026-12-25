@@ -219,10 +219,21 @@ test_agent_memory_roundtrip(void)
     rc = csilk_agent_memory_store(mem, "m2", "2 + 2 = 4", "{\"kind\":\"fact\"}");
     assert(rc == 0);
 
-    /* Recall with an explicit limit and one with the default (<= 0 -> 5). */
+    /* Recall with an explicit limit and verify metadata + text survived. */
     csilk_vector_search_response_t res = {0};
     assert(csilk_agent_memory_recall(mem, "what color is the sky", 2, &res) == 0);
     assert(res.count >= 1 && res.count <= 2);
+    int found_m2_meta = 0;
+    for (size_t i = 0; i < res.count; i++) {
+        if (res.results[i].id && strcmp(res.results[i].id, "m2") == 0 && res.results[i].payload) {
+            const char* kind = csilk_json_get_string(res.results[i].payload, "kind");
+            const char* txt = csilk_json_get_string(res.results[i].payload, "text");
+            if (kind && strcmp(kind, "fact") == 0 && txt && strcmp(txt, "2 + 2 = 4") == 0) {
+                found_m2_meta = 1;
+            }
+        }
+    }
+    assert(found_m2_meta == 1);
     csilk_vector_search_response_free(&res);
 
     res = (csilk_vector_search_response_t){0};

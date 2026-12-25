@@ -3,6 +3,7 @@
  * @brief Declarative YAML/JSON loader for AI Workflows.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -407,15 +408,30 @@ csilk_wf_from_json(const char* json_str)
 /* --- YAML Loader --- */
 
 static csilk_json_t*
-yaml_make_scalar(const char* val)
+yaml_make_scalar(const char* val, yaml_scalar_style_t style)
 {
-    if (strcmp(val, "true") == 0) {
-        return csilk_json_bool(1);
+    if (style == YAML_PLAIN_SCALAR_STYLE && val && val[0] != '\0') {
+        if (strcmp(val, "true") == 0) {
+            return csilk_json_bool(true);
+        }
+        if (strcmp(val, "false") == 0) {
+            return csilk_json_bool(false);
+        }
+        if (strcmp(val, "null") == 0 || strcmp(val, "~") == 0) {
+            return csilk_json_null();
+        }
+        char*     endp = NULL;
+        long long iv = strtoll(val, &endp, 10);
+        if (endp && *endp == '\0') {
+            return csilk_json_int((int64_t)iv);
+        }
+        endp = NULL;
+        double dv = strtod(val, &endp);
+        if (endp && *endp == '\0' && isfinite(dv)) {
+            return csilk_json_number(dv);
+        }
     }
-    if (strcmp(val, "false") == 0) {
-        return csilk_json_bool(0);
-    }
-    return csilk_json_string_new(val);
+    return csilk_json_string_new(val ? val : "");
 }
 
 static bool
@@ -458,7 +474,8 @@ yaml_attach_container(csilk_json_t** root,
         *current_key = NULL;
     } else {
         csilk_json_free(node);
-        node = NULL;
+        CSILK_LOG_E("WorkflowLoader: unexpected nested YAML container without key in '%s'", path);
+        return false;
     }
     if (node) {
         stack[(*stack_ptr)++] = node;
@@ -492,9 +509,11 @@ parse_yaml_file(const char* path)
 
     yaml_event_t event;
     int          done = 0;
+    bool         parse_error = false;
     while (!done) {
         if (!yaml_parser_parse(&parser, &event)) {
             CSILK_LOG_E("WorkflowLoader: YAML parse error in file '%s'", path);
+            parse_error = true;
             break;
         }
 
@@ -502,28 +521,31 @@ parse_yaml_file(const char* path)
         case YAML_MAPPING_START_EVENT:
             if (!yaml_attach_container(
                     &root, stack, &stack_ptr, WF_YAML_MAX_DEPTH, &current_key, false, path)) {
+                parse_error = true;
                 done = 1;
             }
             break;
         case YAML_SEQUENCE_START_EVENT:
             if (!yaml_attach_container(
                     &root, stack, &stack_ptr, WF_YAML_MAX_DEPTH, &current_key, true, path)) {
+                parse_error = true;
                 done = 1;
             }
             break;
         case YAML_SCALAR_EVENT: {
-            csilk_json_t* parent = stack_ptr > 0 ? stack[stack_ptr - 1] : NULL;
-            const char*   val = (const char*)event.data.scalar.value;
+            csilk_json_t*       parent = stack_ptr > 0 ? stack[stack_ptr - 1] : NULL;
+            const char*         val = (const char*)event.data.scalar.value;
+            yaml_scalar_style_t style = event.data.scalar.style;
             if (parent && csilk_json_is_object(parent)) {
                 if (!current_key) {
                     current_key = strdup(val);
                 } else {
-                    csilk_json_add_object(parent, current_key, yaml_make_scalar(val));
+                    csilk_json_add_object(parent, current_key, yaml_make_scalar(val, style));
                     free(current_key);
                     current_key = NULL;
                 }
             } else if (parent && csilk_json_is_array(parent)) {
-                csilk_json_array_append(parent, yaml_make_scalar(val));
+                csilk_json_array_append(parent, yaml_make_scalar(val, style));
             }
             break;
         }
@@ -544,6 +566,10 @@ parse_yaml_file(const char* path)
     yaml_parser_delete(&parser);
     fclose(fh);
     free(current_key);
+    if (parse_error) {
+        csilk_json_free(root);
+        return NULL;
+    }
     return root;
 }
 

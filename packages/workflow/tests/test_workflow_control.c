@@ -169,11 +169,39 @@ test_workflow_or_join()
     printf("test_workflow_or_join: PASS\n");
 }
 
+static void
+test_workflow_loop_edge_and_strict_or_join()
+{
+    printf("Testing loop edge incoming_count and single-branch OR join...\n");
+    atomic_store(&g_or_triggered, 0);
+    csilk_wf_t* wf = csilk_wf_new("or_single_wf");
+
+    csilk_wf_node_t* n_start = csilk_wf_add(wf, "start", start_router_handler, nullptr);
+    csilk_wf_node_t* n_or = csilk_wf_add(wf, "or_node", or_join_handler, nullptr);
+    csilk_wf_node_t* n_never = csilk_wf_add(wf, "never", fast_handler, nullptr);
+    csilk_wf_node_set_join(n_or, CSILK_WF_JOIN_OR);
+
+    /* One matching edge, one unmatched conditional edge, and one loop-back edge. */
+    csilk_wf_bind(n_start, n_or);
+    csilk_wf_on(n_start, "unmatched_cond", n_never);
+    csilk_wf_bind(n_never, n_or);
+    csilk_wf_on_loop(n_or, "never_loop", n_start);
+
+    csilk_data_t in = {"text", "go", nullptr};
+    csilk_wf_run(wf, &in, nullptr);
+    csilk_io_run(csilk_io_default_loop(), CSILK_IO_RUN_DEFAULT);
+
+    assert(atomic_load(&g_or_triggered) == 1);
+    csilk_wf_free(wf);
+    printf("test_workflow_loop_edge_and_strict_or_join: PASS\n");
+}
+
 int
 main()
 {
     test_workflow_error_branch();
     test_workflow_dynamic_route();
     test_workflow_or_join();
+    test_workflow_loop_edge_and_strict_or_join();
     return 0;
 }

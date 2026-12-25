@@ -342,7 +342,7 @@ csilk_wf_node_set_entry(csilk_wf_node_t* node, int is_entry)
 /* --- Connections --- */
 
 static void
-add_edge(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
+add_edge(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to, bool count_incoming)
 {
     if (!from || !to) {
         return;
@@ -360,11 +360,14 @@ add_edge(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
     csilk_wf_edge_t* e = &from->edges[from->edge_count++];
     e->condition = condition ? strdup(condition) : NULL;
     e->target = to;
-    to->incoming_count++;
-    CSILK_LOG_D("Workflow: added edge from '%s' to '%s' (condition: '%s')",
+    if (count_incoming) {
+        to->incoming_count++;
+    }
+    CSILK_LOG_D("Workflow: added edge from '%s' to '%s' (condition: '%s', loop: %d)",
                 from->id,
                 to->id,
-                condition ? condition : "none");
+                condition ? condition : "none",
+                count_incoming ? 0 : 1);
 }
 
 /**
@@ -375,7 +378,7 @@ add_edge(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
 void
 csilk_wf_bind(csilk_wf_node_t* from, csilk_wf_node_t* to)
 {
-    add_edge(from, NULL, to);
+    add_edge(from, NULL, to, true);
 }
 
 /**
@@ -388,11 +391,11 @@ csilk_wf_bind(csilk_wf_node_t* from, csilk_wf_node_t* to)
 void
 csilk_wf_on(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
 {
-    add_edge(from, condition, to);
+    add_edge(from, condition, to, true);
 }
 
 /**
- * @brief Helper identical to csilk_wf_on for creating conditional loops.
+ * @brief Adds a loop-back conditional edge without incrementing target's incoming count.
  * @param from      Source node.
  * @param condition Output type to match.
  * @param to        Target node.
@@ -400,7 +403,7 @@ csilk_wf_on(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
 void
 csilk_wf_on_loop(csilk_wf_node_t* from, const char* condition, csilk_wf_node_t* to)
 {
-    add_edge(from, condition, to);
+    add_edge(from, condition, to, false);
 }
 
 /**
@@ -455,6 +458,7 @@ csilk_wf_set_persistence(csilk_wf_t* wf, const char* wal_dir)
     if (!wf || !wal_dir) {
         return;
     }
+    free(wf->wal_dir);
     wf->wal_dir = strdup(wal_dir);
 #if defined(_WIN32) && !defined(__CYGWIN__)
     (void)mkdir(wal_dir);
@@ -550,15 +554,9 @@ csilk_wf_node_set_retry(csilk_wf_node_t* node, int max_retries, int retry_delay_
 }
 
 static csilk_data_t*
-validate_schema(csilk_wf_node_t* node, csilk_data_t* output)
-{
-    (void)node;
-    return output;
-}
-
-static csilk_data_t*
 remote_pass_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
 {
+    (void)ctx;
     (void)user_data;
     return input;
 }

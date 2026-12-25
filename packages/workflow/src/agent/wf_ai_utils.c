@@ -193,7 +193,14 @@ csilk_agent_memory_store(csilk_agent_memory_t* mem,
         return -1;
     }
 
-    csilk_json_t* payload = metadata_json ? csilk_json_parse(metadata_json) : csilk_json_object();
+    csilk_json_t* payload = NULL;
+    if (metadata_json) {
+        csilk_json_t* parsed = csilk_json_parse(metadata_json);
+        if (parsed && csilk_json_is_object(parsed)) {
+            payload = csilk_json_copy(parsed);
+        }
+        csilk_json_free(parsed);
+    }
     if (!payload) {
         payload = csilk_json_object();
     }
