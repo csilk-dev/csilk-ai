@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(csilk_vector VERSION 2.2.1 LANGUAGES C)
+project(csilk_vector VERSION 2.1.1 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -10,6 +10,12 @@ option(CSILK_BUILD_BENCHMARKS "Build csilk_vector benchmarks" OFF)
 
 find_package(csilk 2.0.0 REQUIRED)
 find_package(CURL REQUIRED)
+
+if(MSVC)
+  set(_csilk_vector_warn /W4)
+else()
+  set(_csilk_vector_warn -Wall -Wextra)
+endif()
 
 # ── Embedded HNSW sub-target (standalone: no CURL, no remote drivers) ──────
 # Owns the HNSW graph engine, snapshot/mmap I/O, SIMD distance kernels and
@@ -31,7 +37,7 @@ set_target_properties(csilk_vector_hnsw PROPERTIES
     EXPORT_NAME hnsw
 )
 target_compile_features(csilk_vector_hnsw PUBLIC c_std_23)
-target_compile_options(csilk_vector_hnsw PRIVATE -Wall -Wextra)
+target_compile_options(csilk_vector_hnsw PRIVATE ${_csilk_vector_warn})
 target_include_directories(csilk_vector_hnsw PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -57,7 +63,7 @@ set_target_properties(csilk_vector PROPERTIES
     EXPORT_NAME vector
 )
 target_compile_features(csilk_vector PUBLIC c_std_23)
-target_compile_options(csilk_vector PRIVATE -Wall -Wextra)
+target_compile_options(csilk_vector PRIVATE ${_csilk_vector_warn})
 target_include_directories(csilk_vector PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -69,7 +75,7 @@ if(UNIX)
   target_link_libraries(csilk_vector PUBLIC m)
 endif()
 
-set(_install_targets csilk_vector_hnsw csilk_vector)
+set(_install_targets csilk_vector)
 if(CSILK_BUILD_SHARED)
   add_library(csilk_vector_shared SHARED
       ${CSILK_VECTOR_HNSW_SOURCES}
@@ -77,13 +83,17 @@ if(CSILK_BUILD_SHARED)
   )
   add_library(csilk_vector::vector_shared ALIAS csilk_vector_shared)
   set_target_properties(csilk_vector_shared PROPERTIES
-      OUTPUT_NAME csilk_vector
       VERSION ${PROJECT_VERSION}
       SOVERSION 1
       EXPORT_NAME vector_shared
   )
+  # On MSVC the import library of a DLL named csilk_vector would collide
+  # with the static csilk_vector.lib, so keep the target name there.
+  if(NOT MSVC)
+    set_target_properties(csilk_vector_shared PROPERTIES OUTPUT_NAME csilk_vector)
+  endif()
   target_compile_features(csilk_vector_shared PUBLIC c_std_23)
-  target_compile_options(csilk_vector_shared PRIVATE -Wall -Wextra)
+  target_compile_options(csilk_vector_shared PRIVATE ${_csilk_vector_warn})
   target_include_directories(csilk_vector_shared PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -97,12 +107,25 @@ if(CSILK_BUILD_SHARED)
   list(APPEND _install_targets csilk_vector_shared)
 endif()
 
+# Two export sets: the curl-free HNSW backend and the curl-dependent umbrella,
+# so the package config can load csilk_vector::hnsw without libcurl.
+install(TARGETS csilk_vector_hnsw
+    EXPORT csilk_vector_hnsw-targets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
 install(TARGETS ${_install_targets}
     EXPORT csilk_vector-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT csilk_vector_hnsw-targets
+    NAMESPACE csilk_vector::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/csilk_vector
+)
 install(EXPORT csilk_vector-targets
     NAMESPACE csilk_vector::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/csilk_vector

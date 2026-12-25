@@ -2,8 +2,37 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(csilk)
-find_dependency(CURL)
 
-include("${CMAKE_CURRENT_LIST_DIR}/csilk_vector-targets.cmake")
+# Curl-free embedded HNSW backend: always available.
+include("${CMAKE_CURRENT_LIST_DIR}/csilk_vector_hnsw-targets.cmake")
+set(csilk_vector_hnsw_FOUND TRUE)
+
+# Umbrella (csilk_vector::vector, remote Milvus/Qdrant drivers) needs libcurl.
+#   find_package(csilk_vector COMPONENTS vector) -> libcurl is required
+#   find_package(csilk_vector COMPONENTS hnsw)   -> libcurl is never searched
+#   find_package(csilk_vector)                   -> umbrella loaded when libcurl
+#                                                   is found, hnsw-only otherwise
+set(_csilk_vector_mode optional)
+if(csilk_vector_FIND_COMPONENTS)
+  if("vector" IN_LIST csilk_vector_FIND_COMPONENTS)
+    set(_csilk_vector_mode required)
+  else()
+    set(_csilk_vector_mode skip)
+  endif()
+endif()
+
+set(csilk_vector_vector_FOUND FALSE)
+if(_csilk_vector_mode STREQUAL "required")
+  find_dependency(CURL)
+  include("${CMAKE_CURRENT_LIST_DIR}/csilk_vector-targets.cmake")
+  set(csilk_vector_vector_FOUND TRUE)
+elseif(_csilk_vector_mode STREQUAL "optional")
+  find_package(CURL QUIET)
+  if(CURL_FOUND)
+    include("${CMAKE_CURRENT_LIST_DIR}/csilk_vector-targets.cmake")
+    set(csilk_vector_vector_FOUND TRUE)
+  endif()
+endif()
+unset(_csilk_vector_mode)
 
 check_required_components(csilk_vector)
