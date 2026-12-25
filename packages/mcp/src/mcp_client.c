@@ -956,15 +956,17 @@ csilk_mcp_client_free(csilk_mcp_client_t* client)
     }
 #if !defined(_WIN32) || defined(__CYGWIN__)
     if (client->child_pid > 0) {
-        int st = 0;
-        if (waitpid(client->child_pid, &st, WNOHANG) != client->child_pid) {
+        int   st = 0;
+        pid_t w = waitpid(client->child_pid, &st, WNOHANG);
+        if (w == 0) {
             kill(client->child_pid, SIGTERM);
             usleep(10000);
-            if (waitpid(client->child_pid, &st, WNOHANG) != client->child_pid) {
+            w = waitpid(client->child_pid, &st, WNOHANG);
+            if (w == 0) {
                 kill(client->child_pid, SIGKILL);
                 /* Blocking waitpid: loop on EINTR so a signal here cannot leave
                  * the child un-reaped (zombie). */
-                int w = waitpid(client->child_pid, &st, 0);
+                w = waitpid(client->child_pid, &st, 0);
                 while (w < 0 && errno == EINTR) {
                     w = waitpid(client->child_pid, &st, 0);
                 }

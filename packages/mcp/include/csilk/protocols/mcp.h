@@ -292,7 +292,8 @@ void csilk_mcp_stdio_pool_release(csilk_mcp_client_t* client);
 /**
  * @brief Evict idle clients whose inactivity exceeds ttl_seconds.
  *
- * @param ttl_seconds Inactivity threshold in seconds (<= 0 uses default 60s or env).
+ * @param ttl_seconds Inactivity threshold in seconds (< 0 uses default 60s or env;
+ *                    0 evicts all idle entries immediately).
  * @return Number of evicted clients.
  */
 int csilk_mcp_stdio_pool_evict_idle(int ttl_seconds);

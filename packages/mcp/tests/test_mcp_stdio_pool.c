@@ -267,6 +267,41 @@ test_pool_reaps_ttl_expired_on_reuse(void)
     unsetenv("CSILK_MCP_STDIO_CACHE_TTL");
 }
 
+static void
+test_pool_safety_regressions(void)
+{
+    csilk_mcp_stdio_pool_shutdown();
+
+    /* 1. Double-release on an idle client must not double-free / UAF. */
+    csilk_mcp_client_t* c1 = csilk_mcp_stdio_pool_acquire_keyed("dbl-rel", "mock_srv", NULL);
+    assert(c1 != NULL);
+    csilk_mcp_stdio_pool_release(c1);
+    csilk_mcp_stdio_pool_release(c1);
+    assert(csilk_mcp_stdio_pool_get_idle_count() == 1);
+    csilk_mcp_client_t* c1_again = csilk_mcp_stdio_pool_acquire_keyed("dbl-rel", "mock_srv", NULL);
+    assert(c1_again == c1);
+    csilk_mcp_stdio_pool_release(c1_again);
+
+    /* 2. Keys >= 128 bytes must normalize consistently and reuse the same slot. */
+    char long_key[200];
+    memset(long_key, 'k', sizeof(long_key) - 1);
+    long_key[sizeof(long_key) - 1] = '\0';
+    csilk_mcp_client_t* lk1 = csilk_mcp_stdio_pool_acquire_keyed(long_key, "mock_long", NULL);
+    assert(lk1 != NULL);
+    csilk_mcp_stdio_pool_release(lk1);
+    csilk_mcp_client_t* lk2 = csilk_mcp_stdio_pool_acquire_keyed(long_key, "mock_long", NULL);
+    assert(lk2 == lk1);
+    csilk_mcp_stdio_pool_release(lk2);
+
+    /* 3. shutdown() while a client is IN_USE detaches it so release() frees cleanly. */
+    csilk_mcp_client_t* busy = csilk_mcp_stdio_pool_acquire_keyed("busy-shutdown", "mock_b", NULL);
+    assert(busy != NULL);
+    csilk_mcp_stdio_pool_shutdown();
+    assert(csilk_mcp_stdio_pool_get_count() == 0);
+    csilk_mcp_stdio_pool_release(busy);
+    assert(csilk_mcp_stdio_pool_get_count() == 0);
+}
+
 int
 main(void)
 {
@@ -277,6 +312,7 @@ main(void)
     test_pool_argv_differentiation();
     test_pool_reaps_dead_child_on_reuse();
     test_pool_reaps_ttl_expired_on_reuse();
+    test_pool_safety_regressions();
     printf("All test_mcp_stdio_pool tests passed!\n");
     return 0;
 }

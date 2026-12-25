@@ -37,7 +37,7 @@ typedef enum {
 typedef struct {
     char                key[128];
     csilk_mcp_client_t* client;
-    time_t              last_used;
+    uint64_t            last_used_ms;
     mcp_slot_state_t    state;
     uint32_t            slot_gen;
 } pool_entry_t;
@@ -45,6 +45,37 @@ typedef struct {
 static pool_entry_t  s_pool[CSILK_MCP_STDIO_POOL_CAP];
 static csilk_mutex_t s_pool_lock;
 static csilk_once_t  s_pool_once = CSILK_ONCE_INIT;
+
+static uint64_t
+pool_monotonic_ms(void)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+static void
+normalize_pool_key(const char* raw_key, char out[128])
+{
+    size_t len = raw_key ? strlen(raw_key) : 0;
+    if (len < 128) {
+        memcpy(out, raw_key ? raw_key : "", len);
+        out[len] = '\0';
+        return;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)raw_key[i];
+        h *= 1099511628211ULL;
+    }
+    snprintf(out, 128, "%.100s#%016llx", raw_key, (unsigned long long)h);
+}
 
 static void
 pool_lock_init(void)
@@ -105,10 +136,11 @@ get_ttl_seconds(void)
 static size_t
 collect_expired_idle_locked(int ttl, csilk_mcp_client_t** out_list, size_t out_cap)
 {
-    time_t now = time(NULL);
-    size_t kept = 0;
+    uint64_t now_ms = pool_monotonic_ms();
+    uint64_t ttl_ms = (ttl > 0) ? (uint64_t)ttl * 1000ULL : 0ULL;
+    size_t   kept = 0;
     for (size_t i = 0; i < CSILK_MCP_STDIO_POOL_CAP && kept < out_cap; i++) {
-        if (s_pool[i].state == MCP_SLOT_IDLE && (now - s_pool[i].last_used) >= (time_t)ttl) {
+        if (s_pool[i].state == MCP_SLOT_IDLE && (now_ms - s_pool[i].last_used_ms) >= ttl_ms) {
             out_list[kept++] = s_pool[i].client;
             s_pool[i].client = NULL;
             s_pool[i].state = MCP_SLOT_EMPTY;
@@ -129,9 +161,9 @@ collect_expired_idle_locked(int ttl, csilk_mcp_client_t** out_list, size_t out_c
  * which *does* report an exited child. A reap here is safe because the child is
  * being declared dead: the slot is dropped by the caller either way.
  */
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(__CYGWIN__)
 static bool
-_mcp_child_alive(const csilk_mcp_client_t* c)
+_mcp_child_alive(csilk_mcp_client_t* c)
 {
     if (!c) {
         return false;
@@ -141,17 +173,19 @@ _mcp_child_alive(const csilk_mcp_client_t* c)
     if (c->child_pid <= 0) {
         return true;
     }
-    if (kill((pid_t)c->child_pid, 0) != 0) {
-        /* ESRCH: already reaped. EPERM: exists but not ours to signal, which
-         * for our own fork'ed children cannot happen. */
-        return errno == EPERM;
+    int   st = 0;
+    pid_t r = waitpid((pid_t)c->child_pid, &st, WNOHANG);
+    if (r == 0) {
+        return true;
     }
-    int st = 0;
-    return waitpid((pid_t)c->child_pid, &st, WNOHANG) == 0;
+    if (r == (pid_t)c->child_pid || (r < 0 && errno == ECHILD)) {
+        c->child_pid = 0; /* Already exited/reaped: prevent future PID-reuse signals. */
+    }
+    return false;
 }
 #else
 static bool
-_mcp_child_alive(const csilk_mcp_client_t* c)
+_mcp_child_alive(csilk_mcp_client_t* c)
 {
     if (!c) {
         return false;
@@ -212,7 +246,7 @@ _mcp_pipe_eof(const csilk_mcp_client_t* c)
  * from the real cause.
  */
 static bool
-_mcp_slot_healthy(const csilk_mcp_client_t* c)
+_mcp_slot_healthy(csilk_mcp_client_t* c)
 {
     return _mcp_child_alive(c) && !_mcp_pipe_eof(c);
 }
@@ -265,26 +299,21 @@ csilk_mcp_stdio_pool_acquire_keyed(const char* key, const char* command, char* c
         return csilk_mcp_client_connect_stdio(command, argv);
     }
 
+    char norm_key[128];
+    normalize_pool_key(key, norm_key);
+
     csilk_mutex_lock(&s_pool_lock);
 
-    /* Phase 1: check for an idle, *healthy* slot. An idle entry whose
-     * subprocess already exited (or whose pipe hit EOF) must never be handed
-     * out: the caller would get a client whose every RPC fails, reported far
-     * from the real cause. Dead entries are reaped on the spot and a fresh
-     * client is spawned instead. The probing helpers never block, so this is
-     * safe under the pool lock.
-     *
-     * Entries idle for longer than the TTL are treated as dead too: nobody
-     * calls evict_idle() from inside the framework, so this scan is the only
-     * place the TTL can be enforced without an external timer. */
-    time_t now = time(NULL);
-    int    ttl = get_ttl_seconds();
-    size_t slot = SIZE_MAX;
+    /* Phase 1: check for an idle, *healthy* slot. */
+    uint64_t now_ms = pool_monotonic_ms();
+    int      ttl = get_ttl_seconds();
+    uint64_t ttl_ms = (ttl > 0) ? (uint64_t)ttl * 1000ULL : 0ULL;
+    size_t   slot = SIZE_MAX;
     for (size_t i = 0; i < CSILK_MCP_STDIO_POOL_CAP; i++) {
-        if (s_pool[i].state != MCP_SLOT_IDLE || strcmp(s_pool[i].key, key) != 0) {
+        if (s_pool[i].state != MCP_SLOT_IDLE || strcmp(s_pool[i].key, norm_key) != 0) {
             continue;
         }
-        if ((now - s_pool[i].last_used) >= (time_t)ttl || !_mcp_slot_healthy(s_pool[i].client)) {
+        if ((now_ms - s_pool[i].last_used_ms) >= ttl_ms || !_mcp_slot_healthy(s_pool[i].client)) {
             csilk_mcp_client_t* dead = s_pool[i].client;
             s_pool[i].client = NULL;
             s_pool[i].state = MCP_SLOT_EMPTY;
@@ -303,14 +332,14 @@ csilk_mcp_stdio_pool_acquire_keyed(const char* key, const char* command, char* c
     }
     if (slot != SIZE_MAX) {
         s_pool[slot].state = MCP_SLOT_IN_USE;
-        s_pool[slot].last_used = time(NULL);
+        s_pool[slot].last_used_ms = pool_monotonic_ms();
         csilk_mcp_client_t* got = s_pool[slot].client;
         csilk_mutex_unlock(&s_pool_lock);
         return got;
     }
 
     /* If initialization is already in progress by another thread, fall back to short-lived */
-    if (find_in_progress_slot(key) != SIZE_MAX) {
+    if (find_in_progress_slot(norm_key) != SIZE_MAX) {
         csilk_mutex_unlock(&s_pool_lock);
         return csilk_mcp_client_connect_stdio(command, argv);
     }
@@ -320,14 +349,14 @@ csilk_mcp_stdio_pool_acquire_keyed(const char* key, const char* command, char* c
 
     /* If pool is full, evict oldest idle entry */
     if (active_count >= (size_t)max || active_count >= CSILK_MCP_STDIO_POOL_CAP) {
-        size_t victim = SIZE_MAX;
-        time_t oldest = 0;
+        size_t   victim = SIZE_MAX;
+        uint64_t oldest = 0;
         for (size_t i = 0; i < CSILK_MCP_STDIO_POOL_CAP; i++) {
             if (s_pool[i].state != MCP_SLOT_IDLE) {
                 continue;
             }
-            if (victim == SIZE_MAX || s_pool[i].last_used < oldest) {
-                oldest = s_pool[i].last_used;
+            if (victim == SIZE_MAX || s_pool[i].last_used_ms < oldest) {
+                oldest = s_pool[i].last_used_ms;
                 victim = i;
             }
         }
@@ -358,10 +387,9 @@ csilk_mcp_stdio_pool_acquire_keyed(const char* key, const char* command, char* c
     s_pool[reserve].state = MCP_SLOT_IN_PROGRESS;
     s_pool[reserve].slot_gen++;
     uint32_t my_gen = s_pool[reserve].slot_gen;
-    strncpy(s_pool[reserve].key, key, sizeof(s_pool[reserve].key) - 1);
-    s_pool[reserve].key[sizeof(s_pool[reserve].key) - 1] = '\0';
+    snprintf(s_pool[reserve].key, sizeof(s_pool[reserve].key), "%s", norm_key);
     s_pool[reserve].client = NULL;
-    s_pool[reserve].last_used = time(NULL);
+    s_pool[reserve].last_used_ms = pool_monotonic_ms();
     csilk_mutex_unlock(&s_pool_lock);
 
     /* Free evicted client outside pool lock */
@@ -386,7 +414,7 @@ csilk_mcp_stdio_pool_acquire_keyed(const char* key, const char* command, char* c
     if (s_pool[reserve].slot_gen == my_gen && s_pool[reserve].state == MCP_SLOT_IN_PROGRESS) {
         s_pool[reserve].client = c;
         s_pool[reserve].state = MCP_SLOT_IN_USE;
-        s_pool[reserve].last_used = time(NULL);
+        s_pool[reserve].last_used_ms = pool_monotonic_ms();
         csilk_mutex_unlock(&s_pool_lock);
         return c;
     }
@@ -446,9 +474,12 @@ csilk_mcp_stdio_pool_release(csilk_mcp_client_t* client)
     csilk_mutex_lock(&s_pool_lock);
 
     for (size_t i = 0; i < CSILK_MCP_STDIO_POOL_CAP; i++) {
-        if (s_pool[i].state == MCP_SLOT_IN_USE && s_pool[i].client == client) {
-            s_pool[i].state = MCP_SLOT_IDLE;
-            s_pool[i].last_used = time(NULL);
+        if (s_pool[i].client == client) {
+            if (s_pool[i].state == MCP_SLOT_IN_USE) {
+                s_pool[i].state = MCP_SLOT_IDLE;
+                s_pool[i].last_used_ms = pool_monotonic_ms();
+            }
+            /* If already MCP_SLOT_IDLE, ignore duplicate release to avoid UAF/double-free. */
             csilk_mutex_unlock(&s_pool_lock);
             return;
         }
@@ -494,6 +525,13 @@ csilk_mcp_stdio_pool_shutdown(void)
     for (size_t i = 0; i < CSILK_MCP_STDIO_POOL_CAP; i++) {
         if (s_pool[i].state == MCP_SLOT_IDLE) {
             dead_list[dead_count++] = s_pool[i].client;
+            s_pool[i].client = NULL;
+            s_pool[i].state = MCP_SLOT_EMPTY;
+            s_pool[i].key[0] = '\0';
+            s_pool[i].slot_gen++;
+        } else if (s_pool[i].state == MCP_SLOT_IN_PROGRESS || s_pool[i].state == MCP_SLOT_IN_USE) {
+            /* Invalidate in-progress slots so Phase 3 frees instead of re-inserting,
+             * and detach in-use slots so subsequent release() frees them cleanly. */
             s_pool[i].client = NULL;
             s_pool[i].state = MCP_SLOT_EMPTY;
             s_pool[i].key[0] = '\0';
