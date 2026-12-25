@@ -343,11 +343,14 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
      * leaked client cannot leave an orphaned server process behind. */
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (job) {
-        JOBOBJECT_BASIC_LIMIT_INFORMATION bl;
-        ZeroMemory(&bl, sizeof(bl));
-        bl.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectBasicLimitInformation, &bl, sizeof(bl));
-        AssignProcessToJobObject(job, pi.hProcess);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION eli;
+        ZeroMemory(&eli, sizeof(eli));
+        eli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &eli, sizeof(eli)) ||
+            !AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
     }
 
     client->win_child = pi.hProcess;
@@ -479,6 +482,11 @@ mcp_stdio_read_line(csilk_mcp_client_t* client, uint64_t deadline_ms, char** out
             continue;
         }
         if (client->win_child && WaitForSingleObject(client->win_child, 0) == WAIT_OBJECT_0) {
+            DWORD tail_avail = 0;
+            if (PeekNamedPipe(client->win_stdout, NULL, 0, NULL, &tail_avail, NULL) &&
+                tail_avail > 0) {
+                continue;
+            }
             break; /* child exited */
         }
         Sleep(remaining > 10 ? 10 : (DWORD)remaining);
@@ -560,8 +568,9 @@ mcp_http_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_
     return 0;
 }
 
+#ifdef CURLWS_TEXT
 static int
-mcp_ws_wait_socket(CURL* curl, short events, uint64_t deadline_ms)
+mcp_ws_wait_socket(CURL* curl, int want_write, uint64_t deadline_ms)
 {
     uint64_t now = mcp_monotonic_ms();
     if (now >= deadline_ms) {
@@ -570,6 +579,7 @@ mcp_ws_wait_socket(CURL* curl, short events, uint64_t deadline_ms)
     uint64_t rem = deadline_ms - now;
     int      wait_ms = rem > 5000ULL ? 5000 : (int)rem;
 #if !defined(_WIN32) || defined(__CYGWIN__)
+    short         events = want_write ? POLLOUT : POLLIN;
     curl_socket_t sockfd = CURL_SOCKET_BAD;
     if (curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &sockfd) == CURLE_OK &&
         sockfd != CURL_SOCKET_BAD) {
@@ -585,11 +595,12 @@ mcp_ws_wait_socket(CURL* curl, short events, uint64_t deadline_ms)
     return 0;
 #else
     (void)curl;
-    (void)events;
+    (void)want_write;
     Sleep(wait_ms > 10 ? 10 : (DWORD)wait_ms);
     return 0;
 #endif
 }
+#endif
 
 static int
 mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_body)
@@ -660,7 +671,7 @@ mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_bo
             CURLcode src = curl_ws_send(
                 curl, req_json + total_sent, req_len - total_sent, &sent, 0, CURLWS_TEXT);
             if (src == CURLE_AGAIN) {
-                if (mcp_ws_wait_socket(curl, POLLOUT, deadline_ms) != 0) {
+                if (mcp_ws_wait_socket(curl, 1, deadline_ms) != 0) {
                     send_ok = 0;
                     break;
                 }
@@ -701,7 +712,7 @@ mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_bo
                     const struct curl_ws_frame* meta = NULL;
                     CURLcode rc = curl_ws_recv(curl, resp + total, cap - total - 1, &nread, &meta);
                     if (rc == CURLE_AGAIN) {
-                        if (mcp_ws_wait_socket(curl, POLLIN, deadline_ms) != 0) {
+                        if (mcp_ws_wait_socket(curl, 0, deadline_ms) != 0) {
                             ok = 0;
                             break;
                         }
@@ -989,6 +1000,7 @@ csilk_mcp_client_free(csilk_mcp_client_t* client)
     if (client->win_child) {
         if (WaitForSingleObject(client->win_child, 0) == WAIT_TIMEOUT) {
             TerminateProcess(client->win_child, 0);
+            WaitForSingleObject(client->win_child, 1000);
         }
         CloseHandle(client->win_child);
         client->win_child = NULL;

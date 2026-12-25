@@ -14,8 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
+#include "csilk/core/platform.h"
 #include "csilk/protocols/mcp.h"
 #include "csilk/protocols/websocket.h"
 #include "csilk/app/app.h"
