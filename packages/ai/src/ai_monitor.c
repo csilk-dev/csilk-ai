@@ -32,10 +32,15 @@ static atomic_uint_fast64_t ai_errors_total = 0;
 static atomic_uint_fast64_t ai_duration_us_total = 0;
 
 /* --- AI Monitor Registry --- */
-static csilk_ctx_t*  g_ai_monitors[16];
-static size_t        g_ai_monitor_count = 0;
-static csilk_mutex_t g_ai_monitor_mutex;
-static csilk_once_t  g_ai_monitor_once = CSILK_ONCE_INIT;
+typedef struct {
+    csilk_ctx_t* ctx;
+    int          ref_held; /**< 1 if registered via admin hook holding csilk_ctx_ref(). */
+} ai_monitor_slot_t;
+
+static ai_monitor_slot_t g_ai_monitors[16];
+static size_t            g_ai_monitor_count = 0;
+static csilk_mutex_t     g_ai_monitor_mutex;
+static csilk_once_t      g_ai_monitor_once = CSILK_ONCE_INIT;
 
 /** @brief Lazily initialise the AI monitor registry mutex (idempotent). */
 static void
@@ -87,31 +92,39 @@ _csilk_ai_broadcast(const char* event,
 {
     ai_ensure_monitor_init();
 
-    csilk_ctx_t* inline_targets[16];
-    size_t       inline_count = 0;
     csilk_ctx_t* dispatch_targets[16];
     size_t       dispatch_count = 0;
+    csilk_ctx_t* evicted_refs[16];
+    size_t       evicted_count = 0;
 
     csilk_mutex_lock(&g_ai_monitor_mutex);
     for (size_t i = 0; i < g_ai_monitor_count;) {
-        csilk_ctx_t* mc = g_ai_monitors[i];
+        csilk_ctx_t* mc = g_ai_monitors[i].ctx;
+        int          held = g_ai_monitors[i].ref_held;
         if (!mc || csilk_ctx_is_closed(mc)) {
+            if (held && mc && evicted_count < 16) {
+                evicted_refs[evicted_count++] = mc;
+            }
             for (size_t j = i; j + 1 < g_ai_monitor_count; j++) {
                 g_ai_monitors[j] = g_ai_monitors[j + 1];
             }
             g_ai_monitor_count--;
             continue;
         }
+        /* Only send to contexts for which we can acquire a lifetime reference;
+         * un-refcounted pointers must never be dereferenced after unlocking. */
         if (csilk_ctx_ref(mc) > 0) {
             dispatch_targets[dispatch_count++] = mc;
-        } else {
-            inline_targets[inline_count++] = mc;
         }
         i++;
     }
     csilk_mutex_unlock(&g_ai_monitor_mutex);
 
-    if (inline_count == 0 && dispatch_count == 0) {
+    for (size_t i = 0; i < evicted_count; i++) {
+        csilk_ctx_unref(evicted_refs[i]);
+    }
+
+    if (dispatch_count == 0) {
         return;
     }
 
@@ -140,11 +153,6 @@ _csilk_ai_broadcast(const char* event,
     csilk_json_free(root);
 
     if (json) {
-        for (size_t i = 0; i < inline_count; i++) {
-            if (!csilk_ctx_is_closed(inline_targets[i])) {
-                csilk_ws_send(inline_targets[i], (const uint8_t*)json, json_len, 0x1);
-            }
-        }
         for (size_t i = 0; i < dispatch_count; i++) {
             csilk_ctx_t*            mc = dispatch_targets[i];
             ai_ws_broadcast_task_t* t = malloc(sizeof(ai_ws_broadcast_task_t));
@@ -228,18 +236,53 @@ csilk_ai_stats_to_json(const csilk_ai_stats_t* stats)
  * are rejected with an error log.
  *
  * @param c Request context to register (must not be NULL). */
-void
-csilk_ai_register_monitor(void* c)
+static void
+ai_register_monitor_internal(void* c, int acquire_ref)
 {
+    if (!c) {
+        return;
+    }
+    csilk_ctx_t* ctx = (csilk_ctx_t*)c;
     ai_ensure_monitor_init();
+
+    int ref_held = 0;
+    if (acquire_ref && csilk_ctx_ref(ctx) > 0) {
+        ref_held = 1;
+    }
+
+    int drop_ref = 0;
     csilk_mutex_lock(&g_ai_monitor_mutex);
+    for (size_t i = 0; i < g_ai_monitor_count; i++) {
+        if (g_ai_monitors[i].ctx == ctx) {
+            /* Already registered: keep existing slot and avoid duplicate entries. */
+            drop_ref = ref_held;
+            csilk_mutex_unlock(&g_ai_monitor_mutex);
+            if (drop_ref) {
+                csilk_ctx_unref(ctx);
+            }
+            return;
+        }
+    }
     if (g_ai_monitor_count < 16) {
-        g_ai_monitors[g_ai_monitor_count++] = (csilk_ctx_t*)c;
+        g_ai_monitors[g_ai_monitor_count].ctx = ctx;
+        g_ai_monitors[g_ai_monitor_count].ref_held = ref_held;
+        g_ai_monitor_count++;
         CSILK_LOG_I("Registered AI monitor: %p", c);
     } else {
+        drop_ref = ref_held;
         CSILK_LOG_E("Failed to register AI monitor: monitor registry is full");
     }
     csilk_mutex_unlock(&g_ai_monitor_mutex);
+
+    if (drop_ref) {
+        csilk_ctx_unref(ctx);
+    }
+}
+
+void
+csilk_ai_register_monitor(void* c)
+{
+    ai_register_monitor_internal(c, 0);
 }
 
 /**
@@ -252,19 +295,29 @@ csilk_ai_unregister_monitor(void* c)
     if (!c) {
         return;
     }
+    csilk_ctx_t* ctx = (csilk_ctx_t*)c;
     ai_ensure_monitor_init();
+    size_t unref_count = 0;
     csilk_mutex_lock(&g_ai_monitor_mutex);
-    for (size_t i = 0; i < g_ai_monitor_count; i++) {
-        if (g_ai_monitors[i] == (csilk_ctx_t*)c) {
+    for (size_t i = 0; i < g_ai_monitor_count;) {
+        if (g_ai_monitors[i].ctx == ctx) {
+            if (g_ai_monitors[i].ref_held) {
+                unref_count++;
+            }
             for (size_t j = i; j + 1 < g_ai_monitor_count; j++) {
                 g_ai_monitors[j] = g_ai_monitors[j + 1];
             }
             g_ai_monitor_count--;
             CSILK_LOG_I("Unregistered AI monitor: %p", c);
-            break;
+            continue;
         }
+        i++;
     }
     csilk_mutex_unlock(&g_ai_monitor_mutex);
+
+    for (size_t i = 0; i < unref_count; i++) {
+        csilk_ctx_unref(ctx);
+    }
 }
 
 static void
@@ -304,7 +357,7 @@ ai_admin_stats(csilk_ctx_t* c)
 static void
 ai_admin_monitor_open(csilk_ctx_t* c)
 {
-    csilk_ai_register_monitor(c);
+    ai_register_monitor_internal(c, 1);
 }
 
 static void
@@ -343,9 +396,15 @@ _csilk_ai_metrics_record_result(
         atomic_fetch_add(&ai_duration_us_total, duration_us);
     }
     if (ok) {
-        atomic_fetch_add(&ai_tokens_total, total_tokens);
-        atomic_fetch_add(&ai_prompt_tokens, prompt_tokens);
-        atomic_fetch_add(&ai_completion_tokens, completion_tokens);
+        if (total_tokens > 0) {
+            atomic_fetch_add(&ai_tokens_total, (uint_fast64_t)total_tokens);
+        }
+        if (prompt_tokens > 0) {
+            atomic_fetch_add(&ai_prompt_tokens, (uint_fast64_t)prompt_tokens);
+        }
+        if (completion_tokens > 0) {
+            atomic_fetch_add(&ai_completion_tokens, (uint_fast64_t)completion_tokens);
+        }
     } else {
         atomic_fetch_add(&ai_errors_total, 1);
     }

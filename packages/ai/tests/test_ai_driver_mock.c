@@ -227,6 +227,10 @@ test_ai_stats_and_monitors(void)
     /* Monitor registry (capacity 16): fill it, verify the full-registry path
      * is reached, then drain.  Each register+unregister pair is a clean no-op
      * on the bookkeeping. */
+    /* NULL monitor must not occupy a registry slot, and duplicates must not
+     * consume extra slots or survive a single unregister. */
+    csilk_ai_register_monitor(NULL);
+    csilk_ai_register_monitor((void*)0x1);
     csilk_ai_register_monitor((void*)0x1);
     csilk_ai_register_monitor((void*)0x2);
     csilk_ai_unregister_monitor((void*)0x1);
@@ -239,7 +243,17 @@ test_ai_stats_and_monitors(void)
         csilk_ai_unregister_monitor((void*)(uintptr_t)(0x100 + i));
     }
     csilk_ai_unregister_monitor((void*)0x2);
-    assert(1);
+
+    /* Negative token counts from custom drivers must not wrap unsigned metrics. */
+    extern void _csilk_ai_metrics_record_result(
+        uint64_t duration_us, int ok, int total_tokens, int prompt_tokens, int completion_tokens);
+    csilk_ai_stats_t before = {0}, after = {0};
+    csilk_ai_get_stats(&before);
+    _csilk_ai_metrics_record_result(10, 1, -5, -3, -2);
+    csilk_ai_get_stats(&after);
+    assert(after.tokens_total == before.tokens_total);
+    assert(after.prompt_tokens == before.prompt_tokens);
+    assert(after.completion_tokens == before.completion_tokens);
     printf("test_ai_stats_and_monitors passed\n");
 }
 
