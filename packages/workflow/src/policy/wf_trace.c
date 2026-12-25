@@ -16,6 +16,27 @@
  * @param wf The workflow instance to visualize.
  * @return A heap-allocated Mermaid.js schema string, or NULL if wf is invalid. The caller takes ownership of the string.
  */
+static void
+mermaid_escape_str(const char* src, char* dst, size_t cap)
+{
+    if (!dst || cap == 0) {
+        return;
+    }
+    size_t pos = 0;
+    if (src) {
+        for (const char* p = src; *p && pos + 1 < cap; p++) {
+            char c = *p;
+            if (c == '"' || c == '<' || c == '>' || c == '\n' || c == '\r' || c == '#' ||
+                c == ';') {
+                dst[pos++] = '_';
+            } else {
+                dst[pos++] = c;
+            }
+        }
+    }
+    dst[pos] = '\0';
+}
+
 char*
 csilk_wf_to_mermaid(csilk_wf_t* wf)
 {
@@ -24,37 +45,40 @@ csilk_wf_to_mermaid(csilk_wf_t* wf)
     }
     size_t buf_size = 8192;
     char*  buf = malloc(buf_size);
+    if (!buf) {
+        return NULL;
+    }
     size_t buf_used = 0;
     buf_used += (size_t)snprintf(buf, buf_size, "graph TD\n");
     for (size_t i = 0; i < wf->node_count; i++) {
         csilk_wf_node_t* n = wf->nodes[i];
-        char             line[512];
-        snprintf(line, sizeof(line), "  \"%s\"[\"%s\"]\n", n->id, n->id);
+        char             id_esc[256];
+        char             line[1024];
+        mermaid_escape_str(n->id, id_esc, sizeof(id_esc));
+        snprintf(line, sizeof(line), "  \"%s\"[\"%s\"]\n", id_esc, id_esc);
         if (buf_used + strlen(line) < buf_size) {
             buf_used += (size_t)snprintf(buf + buf_used, buf_size - buf_used, "%s", line);
         }
         for (size_t j = 0; j < n->edge_count; j++) {
             csilk_wf_edge_t* e = &n->edges[j];
+            char             tgt_esc[256];
+            mermaid_escape_str(e->target->id, tgt_esc, sizeof(tgt_esc));
             if (e->condition) {
-                snprintf(line,
-                         sizeof(line),
-                         "  \"%s\" -- \"%s\" --> \"%s\"\n",
-                         n->id,
-                         e->condition,
-                         e->target->id);
+                char cond_esc[256];
+                mermaid_escape_str(e->condition, cond_esc, sizeof(cond_esc));
+                snprintf(
+                    line, sizeof(line), "  \"%s\" -- \"%s\" --> \"%s\"\n", id_esc, cond_esc, tgt_esc);
             } else {
-                snprintf(line, sizeof(line), "  \"%s\" --> \"%s\"\n", n->id, e->target->id);
+                snprintf(line, sizeof(line), "  \"%s\" --> \"%s\"\n", id_esc, tgt_esc);
             }
             if (buf_used + strlen(line) < buf_size) {
                 buf_used += (size_t)snprintf(buf + buf_used, buf_size - buf_used, "%s", line);
             }
         }
         if (n->error_target) {
-            snprintf(line,
-                     sizeof(line),
-                     "  \"%s\" -. \"error\" .-> \"%s\"\n",
-                     n->id,
-                     n->error_target->id);
+            char err_esc[256];
+            mermaid_escape_str(n->error_target->id, err_esc, sizeof(err_esc));
+            snprintf(line, sizeof(line), "  \"%s\" -. \"error\" .-> \"%s\"\n", id_esc, err_esc);
             if (buf_used + strlen(line) < buf_size) {
                 buf_used += (size_t)snprintf(buf + buf_used, buf_size - buf_used, "%s", line);
             }

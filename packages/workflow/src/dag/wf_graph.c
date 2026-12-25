@@ -144,7 +144,7 @@ csilk_wf_ui_handler(csilk_ctx_t* c)
         "    const wsUrlInput = document.getElementById('ws-url');\n"
         "    const statusIndicator = document.getElementById('status-indicator');\n"
         "    let ws = null;\n"
-        "    mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose' });\n"
+        "    mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'strict' });\n"
         "    function addLog(msg, type = 'info') {\n"
         "      const el = document.createElement('div');\n"
         "      el.className = `p-2 rounded border-l-2 ${type === 'error' ? 'bg-red-900/20 "

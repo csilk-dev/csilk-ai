@@ -75,13 +75,29 @@
         mermaid.initialize({ 
             startOnLoad: true, 
             theme: 'dark',
-            securityLevel: 'loose'
+            securityLevel: 'strict'
         });
 
-        function addLog(msg, type = 'info') {
+        function addLog(msg, type = 'info', highlight = null) {
             const el = document.createElement('div');
             el.className = `p-2 rounded border-l-2 ${type === 'error' ? 'bg-red-900/20 border-red-500' : 'bg-slate-900 border-blue-500'}`;
-            el.innerHTML = `<span class="text-slate-500">[${new Date().toLocaleTimeString()}]</span> ${msg}`;
+            const ts = document.createElement('span');
+            ts.className = 'text-slate-500';
+            ts.textContent = `[${new Date().toLocaleTimeString()}] `;
+            el.appendChild(ts);
+            if (highlight !== null && highlight !== undefined) {
+                if (msg) {
+                    el.appendChild(document.createTextNode(String(msg)));
+                }
+                const b = document.createElement('strong');
+                b.textContent = String(highlight);
+                el.appendChild(b);
+                if (arguments.length > 3 && arguments[3]) {
+                    el.appendChild(document.createTextNode(String(arguments[3])));
+                }
+            } else {
+                el.appendChild(document.createTextNode(String(msg)));
+            }
             logContainer.prepend(el);
         }
 
@@ -99,27 +115,49 @@
             });
         }
 
+        function findSnapshotEl(nodeId) {
+            const cards = snapshotGrid.children;
+            for (let i = 0; i < cards.length; i++) {
+                if (cards[i].dataset.nodeId === nodeId) {
+                    return cards[i];
+                }
+            }
+            return null;
+        }
+
         function updateSnapshot(nodeId, payload) {
-            let el = document.getElementById(`snapshot-${nodeId}`);
+            const key = String(nodeId ?? '');
+            let el = findSnapshotEl(key);
             if (!el) {
                 el = document.createElement('div');
-                el.id = `snapshot-${nodeId}`;
+                el.dataset.nodeId = key;
                 el.className = "bg-slate-900 p-3 rounded-lg border border-slate-700 overflow-hidden";
                 snapshotGrid.appendChild(el);
             }
-            el.innerHTML = `
-                <div class="flex justify-between items-center mb-1">
-                    <span class="font-bold text-blue-400">${nodeId}</span>
-                </div>
-                <pre class="text-[10px] whitespace-pre-wrap break-all h-24 overflow-y-auto text-slate-400">${payload || '...'}</pre>
-            `;
+            el.textContent = '';
+            const header = document.createElement('div');
+            header.className = 'flex justify-between items-center mb-1';
+            const title = document.createElement('span');
+            title.className = 'font-bold text-blue-400';
+            title.textContent = key;
+            header.appendChild(title);
+            const pre = document.createElement('pre');
+            pre.className = 'text-[10px] whitespace-pre-wrap break-all h-24 overflow-y-auto text-slate-400';
+            pre.textContent = payload ? String(payload) : '...';
+            el.appendChild(header);
+            el.appendChild(pre);
         }
 
         async function renderTopology(code) {
             const container = document.getElementById('mermaid-container');
-            container.innerHTML = `<div class="mermaid" id="wf-graph">${code}</div>`;
+            container.textContent = '';
+            const graphEl = document.createElement('div');
+            graphEl.className = 'mermaid';
+            graphEl.id = 'wf-graph';
+            graphEl.textContent = code ? String(code) : '';
+            container.appendChild(graphEl);
             await mermaid.run({
-                nodes: [document.getElementById('wf-graph')]
+                nodes: [graphEl]
             });
         }
 
@@ -148,38 +186,43 @@
         };
 
         async function handleEvent(data) {
+            const payload = data.data !== undefined ? data.data : data.payload;
             switch(data.event) {
                 case 'workflow_topology':
-                    currentTopology = data.payload;
+                    currentTopology = payload || '';
                     await renderTopology(currentTopology);
                     addLog("Workflow topology updated");
                     break;
                 case 'workflow_start':
-                    addLog(`Workflow <b>${data.payload}</b> started`);
+                    addLog('Workflow ', 'info', payload, ' started');
                     break;
                 case 'node_queued':
                     updateNodeUI(data.node_id, 'queued');
-                    addLog(`Node <b>${data.node_id}</b> queued`);
+                    addLog('Node ', 'info', data.node_id, ' queued');
                     break;
                 case 'node_start':
                     updateNodeUI(data.node_id, 'running');
-                    addLog(`Node <b>${data.node_id}</b> running`);
+                    addLog('Node ', 'info', data.node_id, ' running');
                     break;
                 case 'node_finish':
                     updateNodeUI(data.node_id, 'finished');
-                    addLog(`Node <b>${data.node_id}</b> finished`);
-                    updateSnapshot(data.node_id, data.payload);
+                    addLog('Node ', 'info', data.node_id, ' finished');
+                    updateSnapshot(data.node_id, payload);
                     break;
-                case 'node_stream':
-                    const pre = document.getElementById(`snapshot-${data.node_id}`)?.querySelector('pre');
-                    if (pre) pre.innerText += data.payload;
+                case 'node_stream': {
+                    const card = findSnapshotEl(String(data.node_id ?? ''));
+                    const pre = card ? card.querySelector('pre') : null;
+                    if (pre && payload !== undefined && payload !== null) {
+                        pre.textContent += String(payload);
+                    }
                     break;
+                }
                 case 'workflow_paused':
                     updateNodeUI(data.node_id, 'paused');
-                    addLog(`Node <b>${data.node_id}</b> PAUSED`, 'error');
+                    addLog('Node ', 'error', data.node_id, ' PAUSED');
                     break;
                 case 'workflow_end':
-                    addLog(`Workflow completed`, 'success');
+                    addLog("Workflow completed", 'success');
                     break;
             }
         }

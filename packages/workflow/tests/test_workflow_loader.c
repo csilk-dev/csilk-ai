@@ -288,6 +288,26 @@ test_json_entry_point()
     printf("  passed\n");
 }
 
+static void
+test_mermaid_escaping(void)
+{
+    printf("Testing Mermaid escaping against quotes/HTML/newlines...\n");
+    csilk_wf_t*      wf = csilk_wf_new("esc_wf");
+    csilk_wf_node_t* a = csilk_wf_add(wf, "a\"<script>\n", t_handler, nullptr);
+    csilk_wf_node_t* b = csilk_wf_add(wf, "b;end#1", t_handler, nullptr);
+    csilk_wf_on(a, "c\"<x>\r", b);
+
+    char* m = csilk_wf_to_mermaid(wf);
+    assert(m != nullptr);
+    assert(strstr(m, "<script>") == nullptr);
+    assert(strstr(m, "a__script__") != nullptr);
+    assert(strstr(m, "b_end_1") != nullptr);
+    assert(strstr(m, "c__x__") != nullptr);
+    free(m);
+    csilk_wf_free(wf);
+    printf("  passed\n");
+}
+
 int
 main()
 {
@@ -295,6 +315,7 @@ main()
     test_json_null_empty();
     test_json_missing_fields();
     test_mermaid_null();
+    test_mermaid_escaping();
     test_json_parallel_steps();
     test_json_entry_point();
     test_json_condition_loop_join_onerror();

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.24)
 project(csilk_workflow VERSION 2.1.1 LANGUAGES C)
 
 include(GNUInstallDirs)
@@ -94,7 +94,7 @@ set_target_properties(csilk_workflow_core PROPERTIES
     EXPORT_NAME core
 )
 target_compile_features(csilk_workflow_core PUBLIC c_std_23)
-target_compile_options(csilk_workflow_core PRIVATE -Wall -Wextra)
+target_compile_options(csilk_workflow_core PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
 if(CSILK_WORKFLOW_UI_AUTO_REGISTER)
   target_compile_definitions(csilk_workflow_core PRIVATE CSILK_WORKFLOW_UI_AUTO_REGISTER=1)
 endif()
@@ -125,7 +125,7 @@ set_target_properties(csilk_workflow_agent PROPERTIES
     EXPORT_NAME agent
 )
 target_compile_features(csilk_workflow_agent PUBLIC c_std_23)
-target_compile_options(csilk_workflow_agent PRIVATE -Wall -Wextra)
+target_compile_options(csilk_workflow_agent PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
 # Compile the seccomp/namespace skill sandbox on Linux (skill_exec.c checks
 # for the kernel headers itself) so CSILK_SKILL_SANDBOX_* flags are enforced.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -149,7 +149,7 @@ set_target_properties(csilk_workflow_grid PROPERTIES
     EXPORT_NAME grid
 )
 target_compile_features(csilk_workflow_grid PUBLIC c_std_23)
-target_compile_options(csilk_workflow_grid PRIVATE -Wall -Wextra)
+target_compile_options(csilk_workflow_grid PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
 target_compile_definitions(csilk_workflow_grid PRIVATE
     CSILK_WF_CLUSTER_MAX_BINDINGS=${CSILK_WF_CLUSTER_MAX_BINDINGS}
 )
@@ -194,9 +194,10 @@ if(CSILK_BUILD_SHARED)
   target_compile_features(csilk_workflow_shared PUBLIC c_std_23)
   # Single .so embedding all three domain archives (stable soname surface).
   target_link_libraries(csilk_workflow_shared PRIVATE
-      csilk_workflow_core
-      csilk_workflow_agent
-      csilk_workflow_grid
+      $<LINK_LIBRARY:WHOLE_ARCHIVE,csilk_workflow_core>
+      $<LINK_LIBRARY:WHOLE_ARCHIVE,csilk_workflow_agent>
+      $<LINK_LIBRARY:WHOLE_ARCHIVE,csilk_workflow_grid>
+      ${_csilk_wf_yaml_target}
   )
   target_link_libraries(csilk_workflow_shared PUBLIC
       csilk::app
@@ -219,6 +220,7 @@ install(TARGETS ${_install_targets}
     EXPORT csilk_workflow-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES share/csilk/workflow_ui.html
@@ -294,7 +296,7 @@ if(CSILK_BUILD_TESTS)
   foreach(_t IN LISTS CSILK_WORKFLOW_TESTS)
     add_executable(${_t} tests/${_t}.c)
     target_compile_features(${_t} PRIVATE c_std_23)
-    target_compile_options(${_t} PRIVATE -Wall -Wextra -UNDEBUG)
+    target_compile_options(${_t} PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra;-UNDEBUG>)
     target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(${_t} PRIVATE csilk_workflow::workflow)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
