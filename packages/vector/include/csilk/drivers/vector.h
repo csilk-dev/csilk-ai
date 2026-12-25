@@ -80,7 +80,8 @@ typedef struct {
     void (*free)(void* state);
 } csilk_vector_db_driver_t;
 
-/** @brief Probes CPU support for AVX2 SIMD instructions. */
+/** @brief Reports whether the distance kernels were compiled with AVX2
+ *  (compile-time selection via __AVX2__; no runtime dispatch). */
 int csilk_simd_has_avx2(void);
 
 /** @brief Probes whether the build targets NEON SIMD instructions (Apple

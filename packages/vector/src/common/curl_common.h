@@ -24,17 +24,16 @@
 
 enum { CSILK_CURL_DEFAULT_MAX_BYTES = 16 * 1024 * 1024 };
 
-static inline void
-_csilk_curl_global_init_cb(void)
-{
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-}
+/* curl_global_init() is not thread-safe and must run exactly once per
+ * process. A `static csilk_once_t` inside a header-defined static inline
+ * function would give every including translation unit its own flag, so the
+ * once-flag lives in a single TU (vector.c) behind this declaration. */
+void _csilk_vector_curl_global_init_once(void);
 
 static inline void
 csilk_curl_global_init_once(void)
 {
-    static csilk_once_t s_curl_once = CSILK_ONCE_INIT;
-    csilk_once(&s_curl_once, _csilk_curl_global_init_cb);
+    _csilk_vector_curl_global_init_once();
 }
 
 typedef struct {
@@ -234,6 +233,7 @@ _csilk_curl_perform_raw(const char*         method,
         return -1;
     }
 
+    csilk_curl_global_init_once();
     CURL* curl = curl_easy_init();
     if (!curl) {
         if (err_buf && err_cap > 0) {

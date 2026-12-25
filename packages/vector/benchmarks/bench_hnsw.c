@@ -73,6 +73,9 @@ main(void)
         float*  out_scores = NULL;
         size_t  out_count = 0;
         _csilk_hnsw_search(idx, queries[i], TOP_K, &out_ids, &out_scores, &out_count);
+        for (size_t j = 0; j < out_count; j++) {
+            free(out_ids[j]);
+        }
         free(out_ids);
         free(out_scores);
     }

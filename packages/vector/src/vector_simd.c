@@ -4,8 +4,8 @@
  *
  * Implements cosine, L2 (squared Euclidean) and dot-product distance kernels
  * used by the HNSW index, plus a portable aligned memory allocator.  AVX2
- * support is detected at runtime via csilk_simd_has_avx2() (compiled paths
- * are available when __AVX2__ is defined).
+ * kernels are compiled in when __AVX2__ is defined (no runtime dispatch);
+ * csilk_simd_has_avx2() reports whether they are in use.
  *
  * @copyright MIT License
  */
@@ -25,26 +25,19 @@
 #endif
 
 /**
- * @brief Report whether the CPU supports AVX2.
+ * @brief Report whether the distance kernels use AVX2.
  *
- * When compiled with __AVX2__ the answer is a compile-time yes; otherwise on
- * x86-64 it uses the compiler's runtime CPU feature detection, and on other
- * architectures it always returns 0.
+ * The AVX2 kernels are selected at compile time (__AVX2__, e.g. via
+ * -mavx2 / -march=native); there is no runtime dispatch. Reporting the raw
+ * CPU capability would claim AVX2 while the scalar loops actually run, so the
+ * probe reflects what the build really executes.
  *
- * @return 1 if AVX2 is available, 0 otherwise. */
+ * @return 1 if the kernels were compiled with AVX2, 0 otherwise. */
 int
 csilk_simd_has_avx2(void)
 {
 #if defined(__AVX2__)
     return 1;
-#elif defined(__x86_64__) || defined(_M_X64)
-#if defined(__GNUC__) || defined(__clang__)
-    /* __builtin_cpu_supports() returns a CPU feature mask; normalise it to
-     * the documented 0/1 boolean contract. */
-    return __builtin_cpu_supports("avx2") != 0;
-#else
-    return 0;
-#endif
 #else
     return 0;
 #endif
@@ -90,6 +83,16 @@ _csilk_aligned_alloc(size_t alignment, size_t size)
     }
     return ptr;
 #else
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return NULL;
+    }
+    /* raw[-1] stores a void*, so the block must be at least pointer aligned. */
+    if (alignment < sizeof(void*)) {
+        alignment = sizeof(void*);
+    }
+    if (size > SIZE_MAX - alignment - sizeof(void*)) {
+        return NULL;
+    }
     void* ptr = malloc(size + alignment + sizeof(void*));
     if (!ptr) {
         return NULL;
@@ -139,15 +142,17 @@ avx2_hsum256_ps(__m256 v)
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 /** @brief Horizontal sum of a 4-lane float32 NEON vector.
  *
- * On AArch64 the Clang vaddvq reduction returns a scalar float32_t; on
- * 32-bit ARM it returns a broadcast vector, so take lane 0. */
+ * AArch64 has the vaddvq_f32 across-lanes reduction. 32-bit ARM NEON does
+ * not, so fold the high/low halves and pairwise-add instead. */
 static inline float
 neon_hsum128_f32(float32x4_t v)
 {
 #if defined(__aarch64__)
     return (float)vaddvq_f32(v);
 #else
-    return vgetq_f32(vaddvq_f32(v), 0); /* 32-bit ARM */
+    float32x2_t sum = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    sum = vpadd_f32(sum, sum);
+    return (float)vget_lane_f32(sum, 0);
 #endif
 }
 #endif
