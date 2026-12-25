@@ -4,11 +4,18 @@
  * @copyright MIT License
  */
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <unistd.h>
+#endif
 
 #include "raft_internal.h"
+#include "common/wal_port.h"
 
 /* --- Internal Helpers --- */
 
@@ -124,6 +131,195 @@ _raft_ensure_peer_exists_locked(csilk_raft_node_t* node, const char* peer_id, co
 }
 
 /* --- Internal Membership Interface --- */
+
+/* Copy @p n node descriptors out of an untrusted CFG1 payload, forcing NUL
+ * termination of id/addr so later strcmp()/"%s" never read past them. */
+static void
+_raft_conf_copy_nodes(csilk_raft_node_info_t* dst, const uint8_t* src, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        memcpy(&dst[i], src + i * sizeof(csilk_raft_node_info_t), sizeof(csilk_raft_node_info_t));
+        dst[i].id[sizeof(dst[i].id) - 1] = '\0';
+        dst[i].addr[sizeof(dst[i].addr) - 1] = '\0';
+    }
+}
+
+void
+_raft_topology_enqueue_locked(csilk_raft_node_t*          node,
+                              csilk_raft_topology_event_t ev,
+                              const char*                 id,
+                              const char*                 addr)
+{
+    /* Nobody listening (e.g. during WAL recovery): nothing to deliver. */
+    if (!node || !node->topology_cb || node->topo_event_count >= CSILK_RAFT_TOPO_QUEUE_CAP) {
+        return;
+    }
+    csilk_raft_topo_event_t* e = &node->topo_events[node->topo_event_count++];
+    memset(e, 0, sizeof(*e));
+    e->ev = ev;
+    if (id) {
+        snprintf(e->id, sizeof(e->id), "%s", id);
+    }
+    if (addr) {
+        e->has_addr = 1;
+        snprintf(e->addr, sizeof(e->addr), "%s", addr);
+    }
+}
+
+void
+_raft_flush_topology_events(csilk_raft_node_t* node)
+{
+    if (!node) {
+        return;
+    }
+    for (;;) {
+        csilk_raft_topo_event_t batch[CSILK_RAFT_TOPO_QUEUE_CAP];
+        csilk_mutex_lock(&node->mutex);
+        size_t                   n = node->topo_event_count;
+        csilk_raft_topology_cb_t cb = node->topology_cb;
+        void*                    ud = node->topology_user_data;
+        if (n > 0) {
+            memcpy(batch, node->topo_events, n * sizeof(batch[0]));
+            node->topo_event_count = 0;
+        }
+        csilk_mutex_unlock(&node->mutex);
+        if (n == 0) {
+            return;
+        }
+        for (size_t i = 0; cb && i < n; i++) {
+            cb(node,
+               batch[i].ev,
+               batch[i].id[0] ? batch[i].id : NULL,
+               batch[i].has_addr ? batch[i].addr : NULL,
+               ud);
+        }
+    }
+}
+
+int
+_raft_membership_contains_self_locked(const csilk_raft_node_t* node)
+{
+    if (!node || node->membership.old_count == 0) {
+        return 1;
+    }
+    char local_id[64];
+    snprintf(local_id, sizeof(local_id), "%u", node->config.node_id);
+    if (_raft_find_node_info(node->membership.old_nodes, node->membership.old_count, local_id)) {
+        return 1;
+    }
+    return node->membership.state == CSILK_RAFT_CONF_JOINT &&
+           _raft_find_node_info(
+               node->membership.new_nodes, node->membership.new_count, local_id) != NULL;
+}
+
+void
+_raft_membership_set_local_addr_locked(csilk_raft_node_t* node, const char* addr)
+{
+    if (!node || !addr) {
+        return;
+    }
+    char local_id[64];
+    snprintf(local_id, sizeof(local_id), "%u", node->config.node_id);
+    for (size_t i = 0; i < node->membership.old_count; i++) {
+        if (strcmp(node->membership.old_nodes[i].id, local_id) == 0) {
+            snprintf(node->membership.old_nodes[i].addr,
+                     sizeof(node->membership.old_nodes[i].addr),
+                     "%s",
+                     addr);
+        }
+    }
+    for (size_t i = 0; i < node->membership.new_count; i++) {
+        if (strcmp(node->membership.new_nodes[i].id, local_id) == 0) {
+            snprintf(node->membership.new_nodes[i].addr,
+                     sizeof(node->membership.new_nodes[i].addr),
+                     "%s",
+                     addr);
+        }
+    }
+}
+
+static uint32_t
+_raft_memb_crc32(const csilk_raft_memb_disk_t* d)
+{
+    return _csilk_raft_wal_crc32(0, d, offsetof(csilk_raft_memb_disk_t, crc32));
+}
+
+int
+_raft_membership_save_locked(csilk_raft_node_t* node)
+{
+    if (!node) {
+        return -1;
+    }
+    if (!node->memb_path) {
+        return 0;
+    }
+    csilk_raft_memb_disk_t* d = calloc(1, sizeof(*d));
+    if (!d) {
+        return -1;
+    }
+    d->magic = CSILK_RAFT_MEMB_MAGIC;
+    d->version = CSILK_RAFT_MEMB_VERSION;
+    d->state = (uint32_t)node->membership.state;
+    d->old_count = (uint32_t)node->membership.old_count;
+    d->new_count = (uint32_t)node->membership.new_count;
+    d->joint_index = node->membership.joint_index;
+    d->new_index = node->membership.new_index;
+    d->conf_index = node->membership_conf_index;
+    memcpy(d->old_nodes, node->membership.old_nodes, sizeof(d->old_nodes));
+    memcpy(d->new_nodes, node->membership.new_nodes, sizeof(d->new_nodes));
+    d->crc32 = _raft_memb_crc32(d);
+    int rc = _csilk_raft_wal_write_atomic(node->memb_path, d, sizeof(*d));
+    free(d);
+    return rc;
+}
+
+int
+_raft_membership_load_locked(csilk_raft_node_t* node)
+{
+    if (!node || !node->memb_path) {
+        return 0;
+    }
+    int fd = open(node->memb_path, O_RDONLY);
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    csilk_raft_memb_disk_t* d = calloc(1, sizeof(*d));
+    if (!d) {
+        close(fd);
+        return -1;
+    }
+    int rrc = _csilk_raft_wal_read_all(fd, d, sizeof(*d));
+    close(fd);
+    if (rrc != 0 || d->magic != CSILK_RAFT_MEMB_MAGIC || d->version != CSILK_RAFT_MEMB_VERSION ||
+        d->crc32 != _raft_memb_crc32(d) || d->old_count == 0 ||
+        d->old_count > CSILK_RAFT_MAX_MEMBERS || d->new_count > CSILK_RAFT_MAX_MEMBERS ||
+        d->state > (uint32_t)CSILK_RAFT_CONF_JOINT) {
+        free(d);
+        return -1;
+    }
+
+    memset(&node->membership, 0, sizeof(node->membership));
+    node->membership.state = (csilk_raft_conf_state_t)d->state;
+    node->membership.old_count = d->old_count;
+    node->membership.new_count = d->new_count;
+    node->membership.joint_index = d->joint_index;
+    node->membership.new_index = d->new_index;
+    _raft_conf_copy_nodes(node->membership.old_nodes, (const uint8_t*)d->old_nodes, d->old_count);
+    _raft_conf_copy_nodes(node->membership.new_nodes, (const uint8_t*)d->new_nodes, d->new_count);
+    node->membership_conf_index = d->conf_index;
+    node->membership_recovered = 1;
+    free(d);
+
+    for (size_t i = 0; i < node->membership.old_count; i++) {
+        _raft_ensure_peer_exists_locked(
+            node, node->membership.old_nodes[i].id, node->membership.old_nodes[i].addr);
+    }
+    for (size_t i = 0; i < node->membership.new_count; i++) {
+        _raft_ensure_peer_exists_locked(
+            node, node->membership.new_nodes[i].id, node->membership.new_nodes[i].addr);
+    }
+    return 0;
+}
 
 void
 _raft_membership_init_locked(csilk_raft_node_t* node)
@@ -254,42 +450,27 @@ _raft_membership_apply_entry_locked(csilk_raft_node_t* node,
             return -1;
         }
 
-        const csilk_raft_node_info_t* old_src =
-            (const csilk_raft_node_info_t*)(data + sizeof(csilk_raft_conf_entry_hdr_t));
-        const csilk_raft_node_info_t* new_src = old_src + hdr->old_count;
+        const uint8_t* old_src = data + sizeof(csilk_raft_conf_entry_hdr_t);
+        const uint8_t* new_src = old_src + (size_t)hdr->old_count * sizeof(csilk_raft_node_info_t);
 
         node->membership.state = CSILK_RAFT_CONF_JOINT;
         node->membership.joint_index = index;
         node->membership.new_index = 0;
         node->membership.old_count = hdr->old_count;
         node->membership.new_count = hdr->new_count;
+        node->membership_conf_index = index;
 
-        memcpy(
-            node->membership.old_nodes, old_src, hdr->old_count * sizeof(csilk_raft_node_info_t));
-        memcpy(
-            node->membership.new_nodes, new_src, hdr->new_count * sizeof(csilk_raft_node_info_t));
+        _raft_conf_copy_nodes(node->membership.old_nodes, old_src, hdr->old_count);
+        _raft_conf_copy_nodes(node->membership.new_nodes, new_src, hdr->new_count);
 
         /* Add any newly introduced nodes to peer list */
-        char   joined_ids[CSILK_RAFT_MAX_PEERS][64];
-        char   joined_addrs[CSILK_RAFT_MAX_PEERS][128];
-        size_t joined_count = 0;
-
         for (size_t i = 0; i < hdr->new_count; i++) {
-            size_t old_peers = node->peer_count;
-            _raft_ensure_peer_exists_locked(node, new_src[i].id, new_src[i].addr);
-            if (node->peer_count > old_peers && joined_count < CSILK_RAFT_MAX_PEERS) {
-                snprintf(joined_ids[joined_count], sizeof(joined_ids[0]), "%s", new_src[i].id);
-                snprintf(
-                    joined_addrs[joined_count], sizeof(joined_addrs[0]), "%s", new_src[i].addr);
-                joined_count++;
-            }
-        }
-        if (node->topology_cb && joined_count > 0) {
-            csilk_raft_topology_cb_t top_cb = node->topology_cb;
-            void*                    top_ud = node->topology_user_data;
-            for (size_t i = 0; i < joined_count; i++) {
-                top_cb(
-                    node, CSILK_RAFT_TOPOLOGY_NODE_JOINED, joined_ids[i], joined_addrs[i], top_ud);
+            const csilk_raft_node_info_t* ni = &node->membership.new_nodes[i];
+            size_t                        old_peers = node->peer_count;
+            _raft_ensure_peer_exists_locked(node, ni->id, ni->addr);
+            if (node->peer_count > old_peers) {
+                _raft_topology_enqueue_locked(
+                    node, CSILK_RAFT_TOPOLOGY_NODE_JOINED, ni->id, ni->addr);
             }
         }
         return 1;
@@ -302,16 +483,23 @@ _raft_membership_apply_entry_locked(csilk_raft_node_t* node,
             return -1;
         }
 
-        const csilk_raft_node_info_t* new_src =
-            (const csilk_raft_node_info_t*)(data + sizeof(csilk_raft_conf_entry_hdr_t));
+        const uint8_t* new_src = data + sizeof(csilk_raft_conf_entry_hdr_t);
 
+        /* C_new can arrive while STABLE when the C_old,new record was
+         * compacted into a snapshot this node installed: enter the joint
+         * phase now so the commit of C_new still finalizes the transition. */
+        if (node->membership.state != CSILK_RAFT_CONF_JOINT) {
+            node->membership.state = CSILK_RAFT_CONF_JOINT;
+            node->membership.joint_index = index;
+        }
         node->membership.new_index = index;
         node->membership.new_count = hdr->new_count;
-        memcpy(
-            node->membership.new_nodes, new_src, hdr->new_count * sizeof(csilk_raft_node_info_t));
+        node->membership_conf_index = index;
+        _raft_conf_copy_nodes(node->membership.new_nodes, new_src, hdr->new_count);
 
         for (size_t i = 0; i < hdr->new_count; i++) {
-            _raft_ensure_peer_exists_locked(node, new_src[i].id, new_src[i].addr);
+            _raft_ensure_peer_exists_locked(
+                node, node->membership.new_nodes[i].id, node->membership.new_nodes[i].addr);
         }
         return 1;
     }
@@ -345,6 +533,7 @@ _raft_membership_on_commit_locked(csilk_raft_node_t* node)
             uint64_t new_idx = 0;
             if (_raft_wal_append_locked(node, node->current_term, buf, total_len, &new_idx) == 0) {
                 node->membership.new_index = new_idx;
+                node->membership_conf_index = new_idx;
                 _raft_broadcast_append_entries_locked(node);
 
                 /* If Phase 2 entry already meets quorum (e.g. single node or majority satisfied), commit */
@@ -359,6 +548,9 @@ _raft_membership_on_commit_locked(csilk_raft_node_t* node)
 
     /* Phase 2 committed: Finalize transition back to STABLE */
     if (node->membership.new_index > 0 && node->commit_index >= node->membership.new_index) {
+        if (node->membership_conf_index < node->membership.new_index) {
+            node->membership_conf_index = node->membership.new_index;
+        }
         memcpy(node->membership.old_nodes,
                node->membership.new_nodes,
                sizeof(csilk_raft_node_info_t) * node->membership.new_count);
@@ -412,15 +604,15 @@ _raft_membership_on_commit_locked(csilk_raft_node_t* node)
 
         csilk_cond_broadcast(&node->commit_cond);
 
-        /* Notify topology listeners of pruned peers and configuration stabilization */
-        csilk_raft_topology_cb_t top_cb = node->topology_cb;
-        void*                    top_ud = node->topology_user_data;
-        if (top_cb) {
-            for (size_t i = 0; i < pruned_count; i++) {
-                top_cb(node, CSILK_RAFT_TOPOLOGY_NODE_LEFT, pruned_ids[i], NULL, top_ud);
-            }
-            top_cb(node, CSILK_RAFT_TOPOLOGY_CONF_STABLE, NULL, NULL, top_ud);
+        /* The stable configuration is durable from here on, so a restart
+         * does not fall back to the static bootstrap peers. */
+        (void)_raft_membership_save_locked(node);
+
+        /* Notify topology listeners (delivered after node->mutex is released) */
+        for (size_t i = 0; i < pruned_count; i++) {
+            _raft_topology_enqueue_locked(node, CSILK_RAFT_TOPOLOGY_NODE_LEFT, pruned_ids[i], NULL);
         }
+        _raft_topology_enqueue_locked(node, CSILK_RAFT_TOPOLOGY_CONF_STABLE, NULL, NULL);
     }
 }
 
@@ -439,7 +631,25 @@ _raft_membership_on_truncate_locked(csilk_raft_node_t* node, uint64_t from_index
         node->membership.joint_index = 0;
         node->membership.new_index = 0;
         node->membership.new_count = 0;
+
+        /* Drop peers that only the aborted C_old,new introduced. */
+        for (size_t p = 0; p < node->peer_count;) {
+            if (!_raft_find_node_info(
+                    node->membership.old_nodes, node->membership.old_count, node->peers[p].peer_id)) {
+                for (size_t k = p; k + 1 < node->peer_count; k++) {
+                    node->peers[k] = node->peers[k + 1];
+                }
+                node->peer_count--;
+            } else {
+                p++;
+            }
+        }
     }
+    if (node->membership_conf_index >= from_index) {
+        node->membership_conf_index = from_index - 1ULL;
+    }
+    /* Wake change_membership_wait() so it can observe the abort. */
+    csilk_cond_broadcast(&node->commit_cond);
 }
 
 /* --- Public API --- */
@@ -491,9 +701,6 @@ csilk_raft_add_node(csilk_raft_node_t* node, const char* peer_id, const char* pe
     snprintf(new_nodes[new_count].addr, sizeof(new_nodes[new_count].addr), "%s", peer_addr);
     new_count++;
 
-    /* Register peer in transport table so replication traffic starts */
-    _raft_ensure_peer_exists_locked(node, peer_id, peer_addr);
-
     /* Construct Joint Consensus C_old,new log entry */
     size_t total_len = sizeof(csilk_raft_conf_entry_hdr_t) +
                        (node->membership.old_count + new_count) * sizeof(csilk_raft_node_info_t);
@@ -527,7 +734,14 @@ csilk_raft_add_node(csilk_raft_node_t* node, const char* peer_id, const char* pe
     node->membership.joint_index = joint_idx;
     node->membership.new_index = 0;
     node->membership.new_count = new_count;
+    node->membership_conf_index = joint_idx;
     memcpy(node->membership.new_nodes, new_nodes, new_count * sizeof(csilk_raft_node_info_t));
+
+    /* Register the peer only once the C_old,new record is in the log, so a
+     * failed append leaves no phantom peer behind. */
+    _raft_ensure_peer_exists_locked(node, peer_id, peer_addr);
+    /* Queued before the commit check so NODE_JOINED precedes CONF_STABLE. */
+    _raft_topology_enqueue_locked(node, CSILK_RAFT_TOPOLOGY_NODE_JOINED, peer_id, peer_addr);
 
     _raft_broadcast_append_entries_locked(node);
 
@@ -538,13 +752,8 @@ csilk_raft_add_node(csilk_raft_node_t* node, const char* peer_id, const char* pe
         csilk_cond_broadcast(&node->commit_cond);
     }
 
-    csilk_raft_topology_cb_t top_cb = node->topology_cb;
-    void*                    top_ud = node->topology_user_data;
     csilk_mutex_unlock(&node->mutex);
     _raft_flush_apply_callbacks(node);
-    if (top_cb) {
-        top_cb(node, CSILK_RAFT_TOPOLOGY_NODE_JOINED, peer_id, peer_addr, top_ud);
-    }
     return 0;
 }
 

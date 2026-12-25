@@ -26,6 +26,9 @@
 #define CSILK_RAFT_LOG_MAGIC 0x524C4F47   /* "RLOG" Log Record Magic */
 #define CSILK_RAFT_SNAP_MAGIC 0x52534E50  /* "RSNP" Snapshot Magic */
 #define CSILK_RAFT_CONF_MAGIC 0x43464731U /* "CFG1" Membership Config Log Magic */
+#define CSILK_RAFT_MEMB_MAGIC 0x524D4252U /* "RMBR" Persisted membership magic */
+#define CSILK_RAFT_MEMB_VERSION 1U
+#define CSILK_RAFT_TOPO_QUEUE_CAP 64U
 #define CSILK_RAFT_FORMAT_VERSION 1U
 #define CSILK_RAFT_MAX_PEERS 16
 #define CSILK_RAFT_MAX_FRAME_DATA (64U * 1024U * 1024U)
@@ -85,6 +88,29 @@ typedef struct __attribute__((packed)) {
     uint64_t state_len;
     uint32_t hdr_crc32;
 } csilk_raft_snap_disk_hdr_t;
+
+/* membership.bin: the active configuration plus the log index of the last
+ * CFG1 record folded into it (WAL replay skips records at or below it). */
+typedef struct __attribute__((packed)) {
+    uint32_t               magic;
+    uint32_t               version;
+    uint32_t               state;
+    uint32_t               old_count;
+    uint32_t               new_count;
+    uint64_t               joint_index;
+    uint64_t               new_index;
+    uint64_t               conf_index;
+    csilk_raft_node_info_t old_nodes[CSILK_RAFT_MAX_MEMBERS];
+    csilk_raft_node_info_t new_nodes[CSILK_RAFT_MAX_MEMBERS];
+    uint32_t               crc32;
+} csilk_raft_memb_disk_t;
+
+typedef struct {
+    csilk_raft_topology_event_t ev;
+    int                         has_addr;
+    char                        id[64];
+    char                        addr[128];
+} csilk_raft_topo_event_t;
 
 typedef struct {
     uint64_t index;
@@ -173,6 +199,7 @@ struct csilk_raft_node_s {
     char*             meta_path;
     char*             wal_path;
     char*             snap_path;
+    char*             memb_path;
     _csilk_raft_wal_t wal_store;
 
     /* In-memory log suffix (indices > log_base_index) */
@@ -201,6 +228,11 @@ struct csilk_raft_node_s {
     csilk_raft_peer_t       peers[CSILK_RAFT_MAX_PEERS];
     size_t                  peer_count;
     csilk_raft_membership_t membership;
+    /* Log index of the last CFG1 record applied to `membership`. */
+    uint64_t membership_conf_index;
+    /* Set when the configuration was recovered from membership.bin: static
+     * csilk_raft_node_add_peer() calls must then not re-add removed members. */
+    int membership_recovered;
 
     uint64_t election_timeout_ms;
     uint64_t last_heartbeat_time;
@@ -221,9 +253,13 @@ struct csilk_raft_node_s {
     csilk_raft_snapshot_apply_cb_t snapshot_apply_cb;
     void*                          apply_user_data;
 
-    /* Cluster topology event listener */
+    /* Cluster topology event listener. Events raised while node->mutex is
+     * held are queued and delivered by _raft_flush_apply_callbacks() after
+     * the lock is released, so a callback may call any public API. */
     csilk_raft_topology_cb_t topology_cb;
     void*                    topology_user_data;
+    csilk_raft_topo_event_t  topo_events[CSILK_RAFT_TOPO_QUEUE_CAP];
+    size_t                   topo_event_count;
 
     /* Flags set when apply_cb/snapshot_apply_cb must be invoked after the
      * node->mutex is released (to avoid blocking the consensus state
@@ -322,5 +358,14 @@ int  _raft_membership_apply_entry_locked(csilk_raft_node_t* node,
                                          size_t             len);
 void _raft_membership_on_commit_locked(csilk_raft_node_t* node);
 void _raft_membership_on_truncate_locked(csilk_raft_node_t* node, uint64_t from_index);
+int  _raft_membership_save_locked(csilk_raft_node_t* node);
+int  _raft_membership_load_locked(csilk_raft_node_t* node);
+int  _raft_membership_contains_self_locked(const csilk_raft_node_t* node);
+void _raft_membership_set_local_addr_locked(csilk_raft_node_t* node, const char* addr);
+void _raft_topology_enqueue_locked(csilk_raft_node_t*          node,
+                                   csilk_raft_topology_event_t ev,
+                                   const char*                 id,
+                                   const char*                 addr);
+void _raft_flush_topology_events(csilk_raft_node_t* node);
 
 #endif /* CSILK_RAFT_INTERNAL_H */

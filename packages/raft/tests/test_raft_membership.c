@@ -405,6 +405,184 @@ test_topology_listener_callbacks(void)
     printf("test_topology_listener_callbacks passed\n");
 }
 
+/* ---- Follower-side CFG1 delivery via AppendEntries ---------------------- */
+
+static size_t
+build_conf_entry(uint8_t*      buf,
+                 uint8_t       op,
+                 const char**  old_ids,
+                 size_t        old_n,
+                 const char**  new_ids,
+                 size_t        new_n)
+{
+    csilk_raft_conf_entry_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = CSILK_RAFT_CONF_MAGIC;
+    hdr.op = op;
+    hdr.old_count = (uint16_t)old_n;
+    hdr.new_count = (uint16_t)new_n;
+    memcpy(buf, &hdr, sizeof(hdr));
+    size_t pos = sizeof(hdr);
+    for (size_t i = 0; i < old_n + new_n; i++) {
+        csilk_raft_node_info_t ni;
+        memset(&ni, 0, sizeof(ni));
+        const char* id = i < old_n ? old_ids[i] : new_ids[i - old_n];
+        snprintf(ni.id, sizeof(ni.id), "%s", id);
+        snprintf(ni.addr, sizeof(ni.addr), "127.0.0.1:%d", 9100 + atoi(id));
+        memcpy(buf + pos, &ni, sizeof(ni));
+        pos += sizeof(ni);
+    }
+    return pos;
+}
+
+/* Deliver one AppendEntries carrying a single entry to @p node. */
+static void
+send_ae_entry(csilk_raft_node_t* node,
+              uint64_t           prev_idx,
+              uint64_t           prev_term,
+              uint64_t           leader_commit,
+              const uint8_t*     data,
+              size_t             len)
+{
+    static uint8_t         pkt[CSILK_RAFT_RPC_MAX_PACKET];
+    uint8_t                reply[512];
+    csilk_raft_ae_req_t    req;
+    csilk_raft_log_entry_t ent;
+    memset(&req, 0, sizeof(req));
+    memset(&ent, 0, sizeof(ent));
+    req.term = 1;
+    req.leader_id = 1;
+    req.prev_log_index = prev_idx;
+    req.prev_log_term = prev_term;
+    req.leader_commit = leader_commit;
+    req.entry_count = 1;
+    ent.index = prev_idx + 1;
+    ent.term = 1;
+    ent.data = (uint8_t*)data;
+    ent.len = len;
+    int plen = _raft_rpc_encode_ae_req(
+        &req, &ent, 1, pkt + sizeof(csilk_raft_hdr_t), sizeof(pkt) - sizeof(csilk_raft_hdr_t));
+    assert(plen > 0);
+    assert(_csilk_raft_rpc_encode_hdr(
+               CSILK_RAFT_MSG_APPEND_ENTRIES_REQ, 1, (uint32_t)plen, pkt, sizeof(pkt)) > 0);
+    size_t rlen = 0;
+    assert(_raft_handle_rpc_packet(
+               node, pkt, sizeof(csilk_raft_hdr_t) + (size_t)plen, NULL, reply, sizeof(reply),
+               &rlen) == 0);
+    csilk_raft_ae_resp_t resp;
+    assert(rlen > sizeof(csilk_raft_hdr_t));
+    assert(_raft_rpc_decode_ae_resp(
+               reply + sizeof(csilk_raft_hdr_t), rlen - sizeof(csilk_raft_hdr_t), &resp) == 0);
+    assert(resp.success == 1);
+}
+
+typedef struct {
+    int events[16];
+    int n;
+    int reentrant_ok;
+} reentrant_topo_t;
+
+static void
+reentrant_topology_cb(csilk_raft_node_t*          node,
+                      csilk_raft_topology_event_t event,
+                      const char*                 peer_id,
+                      const char*                 peer_addr,
+                      void*                       user_data)
+{
+    (void)peer_id;
+    (void)peer_addr;
+    reentrant_topo_t* st = (reentrant_topo_t*)user_data;
+    /* Public APIs take node->mutex: these used to self-deadlock because the
+     * callback ran while the lock was held. */
+    csilk_raft_membership_t m;
+    if (csilk_raft_get_membership(node, &m) == 0 &&
+        csilk_raft_get_role(node) == CSILK_RAFT_ROLE_FOLLOWER) {
+        st->reentrant_ok++;
+    }
+    if (st->n < 16) {
+        st->events[st->n++] = (int)event;
+    }
+}
+
+static csilk_raft_node_t*
+new_follower(const char* wal_dir)
+{
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 2;
+    cfg.cluster_size = 2;
+    cfg.wal_dir = wal_dir;
+    csilk_raft_node_t* node = csilk_raft_node_new(&cfg);
+    assert(node != nullptr);
+    return node;
+}
+
+static void
+test_topology_cb_reentrancy_and_persistence(void)
+{
+    char  tmpl[] = "/tmp/csilk_raft_memb_XXXXXX";
+    char* dir = csilk_test_mkdtemp(tmpl);
+    assert(dir != nullptr);
+
+    const char* c_old[] = {"1", "2"};
+    const char* c_new[] = {"1", "2", "3"};
+    uint8_t     joint[1024];
+    uint8_t     final_e[1024];
+    size_t      joint_len = build_conf_entry(joint, CSILK_RAFT_CONF_OP_JOINT, c_old, 2, c_new, 3);
+    size_t      final_len = build_conf_entry(final_e, CSILK_RAFT_CONF_OP_FINAL, NULL, 0, c_new, 3);
+
+    /* 1. Callbacks run outside node->mutex and may call the public API. */
+    csilk_raft_node_t* f = new_follower(dir);
+    reentrant_topo_t   st;
+    memset(&st, 0, sizeof(st));
+    assert(csilk_raft_set_topology_cb(f, reentrant_topology_cb, &st) == 0);
+    send_ae_entry(f, 0, 0, 0, joint, joint_len);           /* C_old,new: node 3 joins */
+    send_ae_entry(f, 1, 1, 2, final_e, final_len);         /* C_new, committed */
+    assert(st.n >= 2);
+    assert(st.reentrant_ok == st.n);
+    assert(st.events[0] == CSILK_RAFT_TOPOLOGY_NODE_JOINED);
+    assert(st.events[st.n - 1] == CSILK_RAFT_TOPOLOGY_CONF_STABLE);
+    csilk_raft_node_free(f);
+
+    /* 2. The committed configuration survives a restart, and bootstrap
+     *    add_peer() calls do not resurrect non-members. */
+    f = new_follower(dir);
+    assert(csilk_raft_node_add_peer(f, "9", "127.0.0.1:9109") == 0);
+    csilk_raft_membership_t m;
+    assert(csilk_raft_get_membership(f, &m) == 0);
+    assert(m.state == CSILK_RAFT_CONF_STABLE);
+    assert(m.old_count == 3);
+    int has3 = 0, has9 = 0;
+    for (size_t i = 0; i < m.old_count; i++) {
+        has3 |= strcmp(m.old_nodes[i].id, "3") == 0;
+        has9 |= strcmp(m.old_nodes[i].id, "9") == 0;
+    }
+    assert(has3 && !has9);
+    csilk_raft_node_free(f);
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
+    (void)system(cmd);
+
+    /* 3. An uncommitted C_old,new still in the WAL is replayed on restart
+     *    (no membership.bin yet). */
+    char  tmpl2[] = "/tmp/csilk_raft_memb_XXXXXX";
+    char* dir2 = csilk_test_mkdtemp(tmpl2);
+    assert(dir2 != nullptr);
+    f = new_follower(dir2);
+    send_ae_entry(f, 0, 0, 0, joint, joint_len);
+    csilk_raft_node_free(f);
+    f = new_follower(dir2);
+    assert(csilk_raft_get_membership(f, &m) == 0);
+    assert(m.state == CSILK_RAFT_CONF_JOINT);
+    assert(m.new_count == 3 && m.joint_index == 1);
+    csilk_raft_node_free(f);
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir2);
+    (void)system(cmd);
+
+    printf("test_topology_cb_reentrancy_and_persistence passed\n");
+}
+
 int
 main(void)
 {
@@ -414,6 +592,7 @@ main(void)
     test_joint_consensus_dual_quorum_logic();
     test_dynamic_cluster_add_and_remove();
     test_topology_listener_callbacks();
+    test_topology_cb_reentrancy_and_persistence();
     printf("All Raft Joint Consensus membership tests passed successfully!\n");
     return 0;
 }

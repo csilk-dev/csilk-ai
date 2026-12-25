@@ -249,6 +249,17 @@ raft_wal_recover_record_cb(int fd, uint64_t offset, uint64_t* next_offset, void*
             return -2;
         }
         node->last_log_index = hdr.index;
+
+        /* Re-apply membership records newer than the persisted configuration
+         * so a restart does not revert to the static bootstrap peers. */
+        if (payload && hdr.data_len >= sizeof(csilk_raft_conf_entry_hdr_t) &&
+            hdr.index > node->membership_conf_index) {
+            uint32_t magic = 0;
+            memcpy(&magic, payload, sizeof(magic));
+            if (magic == CSILK_RAFT_CONF_MAGIC) {
+                (void)_raft_membership_apply_entry_locked(node, hdr.index, payload, hdr.data_len);
+            }
+        }
     }
 
     free(payload);
@@ -272,13 +283,16 @@ _raft_wal_open_and_recover(csilk_raft_node_t* node)
     node->meta_path = malloc(dir_len + 32U);
     node->wal_path = malloc(dir_len + 32U);
     node->snap_path = malloc(dir_len + 32U);
-    if (!node->wal_dir || !node->meta_path || !node->wal_path || !node->snap_path) {
+    node->memb_path = malloc(dir_len + 32U);
+    if (!node->wal_dir || !node->meta_path || !node->wal_path || !node->snap_path ||
+        !node->memb_path) {
         return -1;
     }
 
     snprintf(node->meta_path, dir_len + 32U, "%s/meta.bin", node->wal_dir);
     snprintf(node->wal_path, dir_len + 32U, "%s/raft.wal", node->wal_dir);
     snprintf(node->snap_path, dir_len + 32U, "%s/snapshot.bin", node->wal_dir);
+    snprintf(node->memb_path, dir_len + 32U, "%s/membership.bin", node->wal_dir);
 
     if (raft_load_meta_disk(node) != 0) {
         return -1;
@@ -286,6 +300,11 @@ _raft_wal_open_and_recover(csilk_raft_node_t* node)
 
     /* Load snapshot before replaying WAL so compacted prefix is known. */
     if (_raft_snapshot_load_disk_locked(node) != 0) {
+        return -1;
+    }
+
+    /* Persisted configuration first; WAL replay then applies newer CFG1s. */
+    if (_raft_membership_load_locked(node) != 0) {
         return -1;
     }
 
@@ -688,6 +707,10 @@ csilk_raft_node_new(const csilk_raft_config_t* config)
     }
     node->election_timeout_ms = raft_pick_election_timeout(node);
 
+    /* Bootstrap configuration {self}; recovery below may replace it with the
+     * persisted one (it used to run after recovery and wipe it). */
+    _raft_membership_init_locked(node);
+
     if (config->wal_dir && config->wal_dir[0] != '\0') {
         /* Temporarily point config.wal_dir for _raft_wal_open_and_recover */
         node->config.wal_dir = config->wal_dir;
@@ -698,8 +721,6 @@ csilk_raft_node_new(const csilk_raft_config_t* config)
             return NULL;
         }
     }
-
-    _raft_membership_init_locked(node);
 
     return node;
 }
@@ -729,6 +750,7 @@ csilk_raft_node_free(csilk_raft_node_t* node)
     free(node->meta_path);
     free(node->wal_path);
     free(node->snap_path);
+    free(node->memb_path);
     csilk_mutex_unlock(&node->mutex);
 
     csilk_cond_destroy(&node->commit_cond);

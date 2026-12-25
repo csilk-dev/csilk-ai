@@ -158,6 +158,10 @@ _raft_snapshot_install_locked(csilk_raft_node_t* node,
         }
     }
 
+    /* Configuration records at or below the snapshot point are no longer in
+     * the WAL: persist the configuration they produced. */
+    (void)_raft_membership_save_locked(node);
+
     return 0;
 }
 

@@ -335,6 +335,9 @@ _raft_flush_apply_callbacks(csilk_raft_node_t* node)
 
     t_raft_flushing_node = prev_flushing;
     csilk_mutex_unlock(&node->apply_mutex);
+
+    /* Topology events queued under node->mutex, delivered lock-free. */
+    _raft_flush_topology_events(node);
 }
 
 static void

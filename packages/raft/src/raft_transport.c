@@ -213,7 +213,11 @@ csilk_raft_node_add_peer(csilk_raft_node_t* node, const char* peer_id, const cha
                 break;
             }
         }
-        if (!found && node->membership.old_count < CSILK_RAFT_MAX_MEMBERS) {
+        /* With a configuration recovered from membership.bin, bootstrap
+         * add_peer() calls only refresh addresses: re-adding a member that a
+         * committed reconfiguration removed would resurrect the old cluster. */
+        if (!found && !node->membership_recovered &&
+            node->membership.old_count < CSILK_RAFT_MAX_MEMBERS) {
             snprintf(node->membership.old_nodes[node->membership.old_count].id,
                      sizeof(node->membership.old_nodes[node->membership.old_count].id),
                      "%s",
@@ -297,7 +301,22 @@ csilk_raft_node_listen(csilk_raft_node_t* node, const char* bind_addr)
     }
     node->listen_fd = fd;
     node->listen_port = ntohs(bound.sin_port);
-    snprintf(node->listen_addr, sizeof(node->listen_addr), "%s", bind_addr);
+    /* Advertise the resolved host:port (not e.g. "127.0.0.1:0") so peers
+     * that learn this node from a C_old,new record can reach it. */
+    {
+        char     host[128];
+        uint16_t port_unused = 0;
+        if (_raft_parse_host_port(bind_addr, host, sizeof(host), &port_unused) == 0) {
+            snprintf(node->listen_addr,
+                     sizeof(node->listen_addr),
+                     "%s:%u",
+                     host,
+                     (unsigned)node->listen_port);
+        } else {
+            snprintf(node->listen_addr, sizeof(node->listen_addr), "%s", bind_addr);
+        }
+        _raft_membership_set_local_addr_locked(node, node->listen_addr);
+    }
     if (rebind_transport_running && node->listen_fd >= 0 && !node->transport_running) {
         if (csilk_thread_create(&node->transport_thread, raft_transport_loop, node) == 0) {
             node->transport_running = 1;
@@ -405,7 +424,10 @@ csilk_raft_node_tick(csilk_raft_node_t* node, uint64_t now_ms)
             (now - node->last_broadcast_time) >= node->config.heartbeat_interval_ms) {
             _raft_broadcast_append_entries_locked(node);
         }
-    } else if ((node->started || now_ms > 0) && node->peer_count > 0) {
+    } else if ((node->started || now_ms > 0) && node->peer_count > 0 &&
+               _raft_membership_contains_self_locked(node)) {
+        /* A node removed from the configuration must not keep starting
+         * elections and disrupting the remaining cluster. */
         if (now >= node->last_heartbeat_time &&
             (now - node->last_heartbeat_time) >= node->election_timeout_ms) {
             _raft_start_election_locked(node, now);
