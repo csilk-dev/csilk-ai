@@ -16,7 +16,7 @@ Standalone embedded HNSW vector index, SIMD distance kernels (AVX2 on x86, NEON 
 | `csilk_vector::vector` (`csilk_vector`) | Umbrella: `csilk_vector::hnsw` + the global driver registry and `csilk_vector_db_new()` with the Milvus/Qdrant remote drivers | `libcurl` |
 
 The embedded HNSW backend is extracted into the standalone
-`csilk_vector_hnsw` sub-target (present on current `v2.1.1` and carried into
+`csilk_vector_hnsw` sub-target (present on current `v2.1.2` and carried into
 upcoming `v2.2.0`). If you only use the embedded backend, link
 `csilk_vector::hnsw` directly and your build no longer needs libcurl. The
 umbrella target is unchanged for existing consumers — link `csilk_vector::vector`

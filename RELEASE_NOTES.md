@@ -1,7 +1,7 @@
 # csilk-ai Release Notes
 
 Per-release notes and the platform capability matrix. Current CMake project
-versions are `2.1.1` (`v2.1.x`); the `v2.2.0` section below tracks upcoming
+versions are `2.1.2` (`v2.1.x`); the `v2.2.0` section below tracks upcoming
 unreleased changes.
 
 ## v2.2.0 (Unreleased)

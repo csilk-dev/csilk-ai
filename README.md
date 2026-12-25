@@ -9,7 +9,7 @@ Extracted from `csilk-dev/csilk` (`contrib/`) with full git history preserved.
 | `csilk-ai` | Required `csilk` | Notes |
 |---|---|---|
 | `v2.2.x` (unreleased) | `csilk >= 2.0.0` (`SOVERSION 5`) | Linux / macOS build+test; Windows (UCRT) runs portable unit tests via `ctest` (POSIX-dependent tests self-skip). See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the platform capability matrix. `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
-| `v2.1.x` (current: `2.1.1`) | `csilk >= 2.0.0` (`SOVERSION 5`) | Builds & tests on Linux, macOS, and Windows (UCRT/MSYS2; portable tests run via `ctest`, POSIX-dependent tests self-skip). `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
+| `v2.1.x` (current: `2.1.2`) | `csilk >= 2.0.0` (`SOVERSION 5`) | Builds & tests on Linux, macOS, and Windows (UCRT/MSYS2; portable tests run via `ctest`, POSIX-dependent tests self-skip). `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 | `v2.0.x` | `csilk >= 2.0.0` (`SOVERSION 5`) | `workflow` additionally requires `-DCSILK_ENABLE_MQ=ON` (or `-DCSILK_BUILD_STABLE=ON`) |
 
 ## Packages & Topological Order
