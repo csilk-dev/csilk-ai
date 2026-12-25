@@ -13,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32) || defined(__CYGWIN__)
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -51,7 +53,51 @@ mcp_msg_free(csilk_mcp_msg_t* m)
     free(m);
 }
 
-#ifndef _WIN32
+static uint64_t
+mcp_monotonic_ms(void)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+static csilk_once_t g_mcp_sigpipe_once = CSILK_ONCE_INIT;
+
+static void
+mcp_ignore_default_sigpipe_cb(void)
+{
+    struct sigaction old_sa;
+    if (sigaction(SIGPIPE, NULL, &old_sa) == 0 && old_sa.sa_handler == SIG_DFL) {
+        struct sigaction new_sa;
+        memset(&new_sa, 0, sizeof(new_sa));
+        new_sa.sa_handler = SIG_IGN;
+        sigemptyset(&new_sa.sa_mask);
+        (void)sigaction(SIGPIPE, &new_sa, NULL);
+    }
+}
+
+static void
+mcp_ignore_default_sigpipe(void)
+{
+    csilk_once(&g_mcp_sigpipe_once, mcp_ignore_default_sigpipe_cb);
+}
+
+static void
+mcp_set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
 static int
 mcp_client_spawn_stdio(csilk_mcp_client_t* client)
 {
@@ -63,6 +109,8 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
         return 0;
     }
 
+    mcp_ignore_default_sigpipe();
+
     int in_pipe[2] = {-1, -1};  /* parent writes [1], child reads [0] */
     int out_pipe[2] = {-1, -1}; /* child writes [1], parent reads [0] */
     if (pipe(in_pipe) != 0) {
@@ -73,6 +121,10 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
         close(in_pipe[1]);
         return -1;
     }
+    mcp_set_cloexec(in_pipe[0]);
+    mcp_set_cloexec(in_pipe[1]);
+    mcp_set_cloexec(out_pipe[0]);
+    mcp_set_cloexec(out_pipe[1]);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -104,10 +156,85 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
     client->pipe_fd[0] = out_pipe[0];
     client->pipe_fd[1] = in_pipe[1];
     client->child_pid = (int)pid;
+    client->rx_pos = 0;
+    client->rx_len = 0;
     return 0;
 }
 #else
 /* ── Windows / UCRT: spawn the stdio server via CreateProcess + pipes ── */
+static int
+win_buf_append_char(char** buf, size_t* pos, size_t* cap, char c)
+{
+    if (*pos + 2 > *cap) {
+        size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
+        char*  nb = (char*)realloc(*buf, ncap);
+        if (!nb) {
+            return -1;
+        }
+        *buf = nb;
+        *cap = ncap;
+    }
+    (*buf)[(*pos)++] = c;
+    (*buf)[*pos] = '\0';
+    return 0;
+}
+
+/* CommandLineToArgvW-compatible argument quoting. */
+static int
+win_append_quoted_arg(char** buf, size_t* pos, size_t* cap, const char* arg)
+{
+    if (*pos > 0 && win_buf_append_char(buf, pos, cap, ' ') != 0) {
+        return -1;
+    }
+    int need_quote = (arg[0] == '\0') || strpbrk(arg, " \t\n\v\"") != NULL;
+    if (!need_quote) {
+        for (const char* p = arg; *p; p++) {
+            if (win_buf_append_char(buf, pos, cap, *p) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (win_buf_append_char(buf, pos, cap, '"') != 0) {
+        return -1;
+    }
+    for (const char* p = arg;; p++) {
+        size_t bs = 0;
+        while (*p == '\\') {
+            p++;
+            bs++;
+        }
+        if (*p == '\0') {
+            for (size_t i = 0; i < bs * 2; i++) {
+                if (win_buf_append_char(buf, pos, cap, '\\') != 0) {
+                    return -1;
+                }
+            }
+            break;
+        }
+        if (*p == '"') {
+            for (size_t i = 0; i < bs * 2 + 1; i++) {
+                if (win_buf_append_char(buf, pos, cap, '\\') != 0) {
+                    return -1;
+                }
+            }
+            if (win_buf_append_char(buf, pos, cap, '"') != 0) {
+                return -1;
+            }
+        } else {
+            for (size_t i = 0; i < bs; i++) {
+                if (win_buf_append_char(buf, pos, cap, '\\') != 0) {
+                    return -1;
+                }
+            }
+            if (win_buf_append_char(buf, pos, cap, *p) != 0) {
+                return -1;
+            }
+        }
+    }
+    return win_buf_append_char(buf, pos, cap, '"');
+}
+
 static int
 mcp_client_spawn_stdio(csilk_mcp_client_t* client)
 {
@@ -118,34 +245,24 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
         return 0; /* already spawned */
     }
 
-    /* Build "<command> arg1 arg2 ..." (args are argv[1..], mirroring the
-     * POSIX execvp(command, argv) call where argv[0] is the program name). */
-    size_t cmd_len = strlen(client->command);
-    int    have_args = (client->argv && client->argv[1]) != 0;
-    size_t arg_total = cmd_len + 1;
-    if (have_args) {
-        for (int i = 1; client->argv[i]; i++) {
-            arg_total += 1 + strlen(client->argv[i]);
-        }
-    }
-    char*  cmdline = (char*)malloc(arg_total + 1);
-    if (!cmdline) {
+    char*  cmdline = NULL;
+    size_t pos = 0;
+    size_t cap = 0;
+    if (win_append_quoted_arg(&cmdline, &pos, &cap, client->command) != 0) {
+        free(cmdline);
         return -1;
     }
-    size_t pos = 0;
-    memcpy(cmdline + pos, client->command, cmd_len);
-    pos += cmd_len;
+    int have_args = (client->argv && client->argv[0] && client->argv[1]) != 0;
     if (have_args) {
         for (int i = 1; client->argv[i]; i++) {
-            cmdline[pos++] = ' ';
-            size_t alen = strlen(client->argv[i]);
-            memcpy(cmdline + pos, client->argv[i], alen);
-            pos += alen;
+            if (win_append_quoted_arg(&cmdline, &pos, &cap, client->argv[i]) != 0) {
+                free(cmdline);
+                return -1;
+            }
         }
     }
-    cmdline[pos] = '\0';
 
-    int    wide_len = MultiByteToWideChar(CP_UTF8, 0, cmdline, (int)pos + 1, NULL, 0);
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, cmdline, (int)pos + 1, NULL, 0);
     if (wide_len <= 0) {
         free(cmdline);
         return -1;
@@ -158,7 +275,7 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
     MultiByteToWideChar(CP_UTF8, 0, cmdline, (int)pos + 1, wcmd, wide_len);
     free(cmdline);
 
-    /* Two inheritable pipes: stdin (parent writes in_w -> child reads in_r)
+    /* Two pipes: stdin (parent writes in_w -> child reads in_r)
      * and stdout (child writes out_w -> parent reads out_r). */
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
@@ -170,23 +287,46 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
         free(wcmd);
         return -1;
     }
+    if (!SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(in_r);
+        CloseHandle(in_w);
+        free(wcmd);
+        return -1;
+    }
     if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
         CloseHandle(in_r);
         CloseHandle(in_w);
         free(wcmd);
         return -1;
     }
+    if (!SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(in_r);
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        free(wcmd);
+        return -1;
+    }
+
+    /* Keep child stderr separate from JSON-RPC stdout framing. */
+    HANDLE err_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
-    si.hStdError = out_w;
+    si.hStdError = (err_h != INVALID_HANDLE_VALUE) ? err_h : GetStdHandle(STD_ERROR_HANDLE);
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
-    if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (err_h != INVALID_HANDLE_VALUE) {
+        CloseHandle(err_h);
+    }
+    if (!ok) {
         free(wcmd);
         CloseHandle(in_r);
         CloseHandle(in_w);
@@ -215,19 +355,19 @@ mcp_client_spawn_stdio(csilk_mcp_client_t* client)
     client->win_stdout = out_r;
     client->win_job = job;
     client->child_pid = (int)GetProcessId(pi.hProcess);
+    client->rx_pos = 0;
+    client->rx_len = 0;
     return 0;
 }
 #endif
 
 static int
-mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_line)
+mcp_stdio_write_line(csilk_mcp_client_t* client, const char* req_json)
 {
     if (mcp_client_spawn_stdio(client) != 0) {
         return -1;
     }
 
-#if defined(_WIN32) && !defined(__CYGWIN__)
-    /* Windows stdio I/O over the handles created by mcp_client_spawn_stdio(). */
     size_t rlen = strlen(req_json);
     char*  line = malloc(rlen + 2);
     if (!line) {
@@ -237,82 +377,21 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
     line[rlen] = '\n';
     line[rlen + 1] = '\0';
 
-    /* Write the request line, handling partial writes. */
+#if defined(_WIN32) && !defined(__CYGWIN__)
     DWORD to_write = (DWORD)(rlen + 1);
     while (to_write > 0) {
         DWORD written = 0;
         if (!WriteFile(client->win_stdin, line + ((rlen + 1) - to_write), to_write, &written, NULL) ||
             written == 0) {
             free(line);
+            client->initialized = 0;
             return -1;
         }
         to_write -= written;
     }
     free(line);
-
-    /* Read the response one byte at a time until '\n' or EOF, bounded by a
-     * 5000ms deadline. The pipe read handle is waitable: it is signalled when
-     * data is available OR the child has closed stdout, so a short poll keeps
-     * us responsive without blocking past the deadline. */
-    size_t    cap = 4096;
-    size_t    len = 0;
-    char*     buf = malloc(cap);
-    if (!buf) {
-        return -1;
-    }
-    ULONGLONG deadline = GetTickCount64() + 5000;
-    for (;;) {
-        char  ch = 0;
-        DWORD n = 0;
-        if (WaitForSingleObject(client->win_stdout, 0) == WAIT_OBJECT_0) {
-            if (!ReadFile(client->win_stdout, &ch, 1, &n, NULL) || n == 0) {
-                break; /* child closed stdout (EOF) or I/O error */
-            }
-            if (ch == '\n') {
-                break;
-            }
-            if (len + 2 >= cap) {
-                if (cap > (size_t)(16 * 1024 * 1024)) {
-                    free(buf);
-                    return -1;
-                }
-                cap *= 2;
-                char* nb = realloc(buf, cap);
-                if (!nb) {
-                    free(buf);
-                    return -1;
-                }
-                buf = nb;
-            }
-            buf[len++] = ch;
-        }
-        if (GetTickCount64() > deadline) {
-            free(buf);
-            return -1;
-        }
-        if (client->win_child && WaitForSingleObject(client->win_child, 0) == WAIT_OBJECT_0) {
-            break; /* child exited: stdout is at EOF */
-        }
-        Sleep(10);
-    }
-    buf[len] = '\0';
-    if (len == 0) {
-        free(buf);
-        return -1;
-    }
-    *out_line = buf;
     return 0;
 #else
-
-    size_t rlen = strlen(req_json);
-    char*  line = malloc(rlen + 2);
-    if (!line) {
-        return -1;
-    }
-    memcpy(line, req_json, rlen);
-    line[rlen] = '\n';
-    line[rlen + 1] = '\0';
-
     size_t sent = 0;
     while (sent < rlen + 1) {
         ssize_t w = write(client->pipe_fd[1], line + sent, (rlen + 1) - sent);
@@ -321,12 +400,20 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
                 continue;
             }
             free(line);
+            client->initialized = 0;
             return -1;
         }
         sent += (size_t)w;
     }
     free(line);
+    return 0;
+#endif
+}
 
+static int
+mcp_stdio_read_line(csilk_mcp_client_t* client, uint64_t deadline_ms, char** out_line)
+{
+    enum { MCP_STDIO_MAX_LINE = 16 * 1024 * 1024 };
     size_t cap = 4096;
     size_t len = 0;
     char*  buf = malloc(cap);
@@ -335,50 +422,109 @@ mcp_stdio_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out
     }
 
     for (;;) {
+        /* First drain any buffered bytes already read from the pipe. */
+        while (client->rx_pos < client->rx_len) {
+            char ch = client->rx_buf[client->rx_pos++];
+            if (ch == '\n') {
+                buf[len] = '\0';
+                if (len == 0) {
+                    free(buf);
+                    return -1;
+                }
+                *out_line = buf;
+                return 0;
+            }
+            if (len + 2 >= cap) {
+                if (cap >= MCP_STDIO_MAX_LINE) {
+                    free(buf);
+                    return -1;
+                }
+                size_t next_cap = cap * 2;
+                if (next_cap > MCP_STDIO_MAX_LINE) {
+                    next_cap = MCP_STDIO_MAX_LINE;
+                }
+                char* nb = realloc(buf, next_cap);
+                if (!nb) {
+                    free(buf);
+                    return -1;
+                }
+                buf = nb;
+                cap = next_cap;
+            }
+            buf[len++] = ch;
+        }
+        client->rx_pos = 0;
+        client->rx_len = 0;
+
+        uint64_t now = mcp_monotonic_ms();
+        if (now >= deadline_ms) {
+            free(buf);
+            client->initialized = 0;
+            return -1;
+        }
+        uint64_t remaining = deadline_ms - now;
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        DWORD avail = 0;
+        if (!PeekNamedPipe(client->win_stdout, NULL, 0, NULL, &avail, NULL)) {
+            break; /* EOF / broken pipe */
+        }
+        if (avail > 0) {
+            DWORD want = (avail > sizeof(client->rx_buf)) ? (DWORD)sizeof(client->rx_buf) : avail;
+            DWORD n = 0;
+            if (!ReadFile(client->win_stdout, client->rx_buf, want, &n, NULL) || n == 0) {
+                break;
+            }
+            client->rx_len = (size_t)n;
+            continue;
+        }
+        if (client->win_child && WaitForSingleObject(client->win_child, 0) == WAIT_OBJECT_0) {
+            break; /* child exited */
+        }
+        Sleep(remaining > 10 ? 10 : (DWORD)remaining);
+#else
+        int           timeout_ms = remaining > (uint64_t)5000 ? 5000 : (int)remaining;
         struct pollfd pfd = {.fd = client->pipe_fd[0], .events = POLLIN};
-        int           prc = poll(&pfd, 1, 5000);
-        if (prc <= 0) {
-            if (prc < 0 && errno == EINTR) {
+        int           prc = poll(&pfd, 1, timeout_ms);
+        if (prc < 0) {
+            if (errno == EINTR) {
                 continue;
             }
             free(buf);
+            client->initialized = 0;
             return -1;
         }
-        char    ch = 0;
-        ssize_t n = read(client->pipe_fd[0], &ch, 1);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
+        if (prc == 0) {
+            free(buf);
+            client->initialized = 0;
+            return -1;
+        }
+        if (pfd.revents & POLLIN) {
+            ssize_t n = read(client->pipe_fd[0], client->rx_buf, sizeof(client->rx_buf));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
             }
+            if (n == 0) {
+                break; /* EOF */
+            }
+            client->rx_len = (size_t)n;
+        } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
             break;
         }
-        if (ch == '\n') {
-            break;
-        }
-        if (len + 2 >= cap) {
-            if (cap > (size_t)(16 * 1024 * 1024)) {
-                free(buf);
-                return -1;
-            }
-            cap *= 2;
-            char* nb = realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                return -1;
-            }
-            buf = nb;
-        }
-        buf[len++] = ch;
+#endif
     }
+
     buf[len] = '\0';
     if (len == 0) {
         free(buf);
+        client->initialized = 0;
         return -1;
     }
     *out_line = buf;
     return 0;
-
-#endif /* _WIN32 */
 }
 
 static int
@@ -415,6 +561,37 @@ mcp_http_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_
 }
 
 static int
+mcp_ws_wait_socket(CURL* curl, short events, uint64_t deadline_ms)
+{
+    uint64_t now = mcp_monotonic_ms();
+    if (now >= deadline_ms) {
+        return -1;
+    }
+    uint64_t rem = deadline_ms - now;
+    int      wait_ms = rem > 5000ULL ? 5000 : (int)rem;
+#if !defined(_WIN32) || defined(__CYGWIN__)
+    curl_socket_t sockfd = CURL_SOCKET_BAD;
+    if (curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &sockfd) == CURLE_OK &&
+        sockfd != CURL_SOCKET_BAD) {
+        struct pollfd pfd = {.fd = sockfd, .events = events};
+        int           rc = poll(&pfd, 1, wait_ms);
+        if (rc < 0 && errno == EINTR) {
+            return 0;
+        }
+        return rc > 0 ? 0 : -1;
+    }
+    struct timespec req = {.tv_sec = 0, .tv_nsec = (wait_ms > 10 ? 10 : wait_ms) * 1000000L};
+    nanosleep(&req, NULL);
+    return 0;
+#else
+    (void)curl;
+    (void)events;
+    Sleep(wait_ms > 10 ? 10 : (DWORD)wait_ms);
+    return 0;
+#endif
+}
+
+static int
 mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_body)
 {
     const char* url = client->ws_url[0] ? client->ws_url : client->sse_url;
@@ -423,16 +600,22 @@ mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_bo
     }
 
 #ifdef CURLWS_TEXT
-    char target_url[320];
+    csilk_curl_global_init_once();
+
+    char check_url[320];
     if (strncmp(url, "ws://", 5) == 0) {
-        snprintf(target_url, sizeof(target_url), "http://%s", url + 5);
+        snprintf(check_url, sizeof(check_url), "http://%s", url + 5);
     } else if (strncmp(url, "wss://", 6) == 0) {
-        snprintf(target_url, sizeof(target_url), "https://%s", url + 6);
+        snprintf(check_url, sizeof(check_url), "https://%s", url + 6);
     } else {
-        snprintf(target_url, sizeof(target_url), "%s", url);
+        snprintf(check_url, sizeof(check_url), "%s", url);
     }
 
-    if (!csilk_curl_url_allowed(target_url)) {
+    char pin_host[256] = {0};
+    char pin_ip[64] = {0};
+    int  pin_port = 0;
+    if (!csilk_curl_resolve_target(
+            check_url, pin_host, sizeof(pin_host), pin_ip, sizeof(pin_ip), &pin_port)) {
         return -1;
     }
 
@@ -441,14 +624,55 @@ mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_bo
         return -1;
     }
 
-    curl_easy_setopt(curl, CURLOPT_URL, target_url);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
     csilk_curl_apply_safe_defaults(curl, 3000L, 5000L);
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "ws,wss");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "ws,wss");
+#endif
+
+    struct curl_slist* pinned = NULL;
+    if (pin_host[0] != '\0' && pin_ip[0] != '\0') {
+        char resolve_line[400];
+        if (strchr(pin_ip, ':') != NULL) {
+            snprintf(resolve_line, sizeof(resolve_line), "%s:%d:[%s]", pin_host, pin_port, pin_ip);
+        } else {
+            snprintf(resolve_line, sizeof(resolve_line), "%s:%d:%s", pin_host, pin_port, pin_ip);
+        }
+        pinned = curl_slist_append(NULL, resolve_line);
+        if (!pinned) {
+            curl_easy_cleanup(curl);
+            return -1;
+        }
+        curl_easy_setopt(curl, CURLOPT_RESOLVE, pinned);
+    }
 
     CURLcode res = curl_easy_perform(curl);
+    curl_slist_free_all(pinned);
     if (res == CURLE_OK) {
-        size_t sent = 0;
-        if (curl_ws_send(curl, req_json, strlen(req_json), &sent, 0, CURLWS_TEXT) == CURLE_OK) {
+        uint64_t deadline_ms = mcp_monotonic_ms() + 5000ULL;
+        size_t   req_len = strlen(req_json);
+        size_t   total_sent = 0;
+        int      send_ok = 1;
+        while (total_sent < req_len) {
+            size_t   sent = 0;
+            CURLcode src = curl_ws_send(
+                curl, req_json + total_sent, req_len - total_sent, &sent, 0, CURLWS_TEXT);
+            if (src == CURLE_AGAIN) {
+                if (mcp_ws_wait_socket(curl, POLLOUT, deadline_ms) != 0) {
+                    send_ok = 0;
+                    break;
+                }
+                continue;
+            }
+            if (src != CURLE_OK) {
+                send_ok = 0;
+                break;
+            }
+            total_sent += sent;
+        }
+        if (send_ok) {
             enum { MCP_WS_MAX_RESP = 16 * 1024 * 1024 };
             size_t cap = 4096;
             size_t total = 0;
@@ -477,6 +701,10 @@ mcp_ws_roundtrip(csilk_mcp_client_t* client, const char* req_json, char** out_bo
                     const struct curl_ws_frame* meta = NULL;
                     CURLcode rc = curl_ws_recv(curl, resp + total, cap - total - 1, &nread, &meta);
                     if (rc == CURLE_AGAIN) {
+                        if (mcp_ws_wait_socket(curl, POLLIN, deadline_ms) != 0) {
+                            ok = 0;
+                            break;
+                        }
                         continue;
                     }
                     if (rc != CURLE_OK) {
@@ -525,8 +753,9 @@ mcp_client_rpc(csilk_mcp_client_t* client, const char* method, csilk_json_t* par
         }
         return NULL;
     }
+    int64_t expected_id = ++client->next_id;
     csilk_json_add_string(req_obj, "jsonrpc", "2.0");
-    csilk_json_add_int(req_obj, "id", ++client->next_id);
+    csilk_json_add_int(req_obj, "id", expected_id);
     csilk_json_add_string(req_obj, "method", method);
     if (params_owned) {
         csilk_json_add_object(req_obj, "params", params_owned);
@@ -538,10 +767,34 @@ mcp_client_rpc(csilk_mcp_client_t* client, const char* method, csilk_json_t* par
         return NULL;
     }
 
+    if (client->is_stdio) {
+        int wrc = mcp_stdio_write_line(client, req_str);
+        free(req_str);
+        if (wrc != 0) {
+            return NULL;
+        }
+        uint64_t deadline_ms = mcp_monotonic_ms() + 5000ULL;
+        for (int tries = 0; tries < 64; tries++) {
+            char* resp_str = NULL;
+            if (mcp_stdio_read_line(client, deadline_ms, &resp_str) != 0 || !resp_str) {
+                free(resp_str);
+                return NULL;
+            }
+            csilk_mcp_msg_t* resp = _csilk_mcp_msg_parse(resp_str, strlen(resp_str), NULL);
+            free(resp_str);
+            if (resp && resp->id && csilk_json_is_number(resp->id) &&
+                csilk_json_int_value(resp->id) == expected_id) {
+                return resp;
+            }
+            /* Skip unsolicited server notifications or mismatched IDs. */
+            mcp_msg_free(resp);
+        }
+        return NULL;
+    }
+
     char* resp_str = NULL;
-    int   rc = client->is_stdio ? mcp_stdio_roundtrip(client, req_str, &resp_str)
-                                : (client->is_ws ? mcp_ws_roundtrip(client, req_str, &resp_str)
-                                                 : mcp_http_roundtrip(client, req_str, &resp_str));
+    int   rc = client->is_ws ? mcp_ws_roundtrip(client, req_str, &resp_str)
+                             : mcp_http_roundtrip(client, req_str, &resp_str);
     free(req_str);
     if (rc != 0 || !resp_str) {
         free(resp_str);
@@ -1009,7 +1262,9 @@ csilk_mcp_client_inject_context(csilk_mcp_client_t* client, csilk_ai_context_t* 
     if (!client || !ctx) {
         return -1;
     }
+    csilk_mutex_lock(&client->mutex);
     if (mcp_client_ensure_initialized(client) != 0) {
+        csilk_mutex_unlock(&client->mutex);
         return -1;
     }
 
@@ -1018,6 +1273,7 @@ csilk_mcp_client_inject_context(csilk_mcp_client_t* client, csilk_ai_context_t* 
     /* 1. Fetch prompts */
     csilk_json_t*    prompt_params = csilk_json_object();
     csilk_mcp_msg_t* p_resp = mcp_client_rpc(client, "prompts/list", prompt_params);
+    csilk_mutex_unlock(&client->mutex);
     if (p_resp && p_resp->result) {
         csilk_json_t* prompts = csilk_json_get_array(p_resp->result, "prompts");
         if (prompts) {
@@ -1043,8 +1299,10 @@ csilk_mcp_client_inject_context(csilk_mcp_client_t* client, csilk_ai_context_t* 
     }
 
     /* 2. Fetch resources */
+    csilk_mutex_lock(&client->mutex);
     csilk_json_t*    res_params = csilk_json_object();
     csilk_mcp_msg_t* r_resp = mcp_client_rpc(client, "resources/list", res_params);
+    csilk_mutex_unlock(&client->mutex);
     if (r_resp && r_resp->result) {
         csilk_json_t* resources = csilk_json_get_array(r_resp->result, "resources");
         if (resources) {

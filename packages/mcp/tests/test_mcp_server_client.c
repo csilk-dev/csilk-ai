@@ -66,22 +66,25 @@ test_mcp_client_bridge_to_registry(void)
     fprintf(f,
             "#!/bin/sh\n"
             "while IFS= read -r line; do\n"
+            "  req_id=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+            "  [ -z \"$req_id\" ] && req_id=1\n"
             "  case \"$line\" in\n"
             "    *'\"method\":\"initialize\"'*)\n"
             "      printf "
-            "'{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n'\n"
+            "'{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n' "
+            "\"$req_id\"\n"
             "      ;;\n"
             "    *'\"method\":\"tools/list\"'*)\n"
             "      printf "
-            "'{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calc_sum\","
+            "'{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"tools\":[{\"name\":\"calc_sum\","
             "\"description\":\"Add two "
             "integers\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":"
-            "\"integer\"}}}}]}}\\n'\n"
+            "\"integer\"}}}}]}}\\n' \"$req_id\"\n"
             "      ;;\n"
             "    *'\"method\":\"tools/call\"'*)\n"
             "      printf "
-            "'{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":"
-            "\"{\\\\\"sum\\\\\":7}\"}],\"isError\":false}}\\n'\n"
+            "'{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":"
+            "\"{\\\\\"sum\\\\\":7}\"}],\"isError\":false}}\\n' \"$req_id\"\n"
             "      ;;\n"
             "  esac\n"
             "done\n");
@@ -227,6 +230,39 @@ test_mcp_client_context_injection(void)
     printf("test_mcp_client_context_injection passed\n");
 }
 
+static void
+test_mcp_client_skips_notifications(void)
+{
+    const char* script = "/tmp/csilk_mock_mcp_notif.sh";
+    FILE*       f = fopen(script, "w");
+    assert(f != nullptr);
+    fprintf(f,
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"tools/call\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"matched\"}]}}\\n'\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n");
+    fclose(f);
+
+    char*               argv[] = {"/bin/sh", (char*)script, nullptr};
+    csilk_mcp_client_t* client = csilk_mcp_client_connect_stdio("/bin/sh", argv);
+    assert(client != nullptr);
+    char* res = csilk_mcp_client_call_tool(client, "ping", "{}");
+    assert(res != nullptr && strcmp(res, "matched") == 0);
+    free(res);
+    csilk_mcp_client_free(client);
+    remove(script);
+    printf("test_mcp_client_skips_notifications passed\n");
+}
+
 int
 main(void)
 {
@@ -236,6 +272,7 @@ main(void)
     test_mcp_client_boundary_guards();
     test_mcp_ws_transport();
     test_mcp_client_context_injection();
+    test_mcp_client_skips_notifications();
     printf("All test_mcp_server_client tests passed!\n");
     return 0;
 }

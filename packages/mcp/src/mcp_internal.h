@@ -86,6 +86,9 @@ struct csilk_mcp_client_s {
     int           is_ws;
     int           pipe_fd[2]; /* [0]: read (from child stdout), [1]: write (to child stdin) */
     int           child_pid;
+    char          rx_buf[4096];
+    size_t        rx_pos;
+    size_t        rx_len;
 #if defined(_WIN32) && !defined(__CYGWIN__)
     /* Windows stdio subprocess handles (POSIX uses pipe_fd/child_pid above). */
     HANDLE        win_child;  /* process handle (NULL until spawned) */
