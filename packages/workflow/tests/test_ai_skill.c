@@ -467,27 +467,79 @@ test_local_exec(void)
     assert(out && strstr(out, "\"exit_code\":0"));
     free(out);
 
-    /* 9. Env variable injection: a script that reads the env var. */
+    /* 9. Env variable injection + dangerous env filtering. */
     {
-        csilk_skill_exec_cfg_t rcfg5 = {.root = (char*)"/tmp/skill_exec_root",
-                                        .timeout_ms = 5000,
-                                        .max_output_bytes = 1024,
-                                        .env = "MY_TEST_VAR=hello_env"};
+        csilk_skill_exec_cfg_t rcfg5 = {
+            .root = (char*)"/tmp/skill_exec_root",
+            .timeout_ms = 5000,
+            .max_output_bytes = 1024,
+            .env = "LD_PRELOAD=/tmp/x.so PATH=/tmp MY_TEST_VAR=hello_env"};
         assert(csilk_ai_skill_set_exec_cfg(sk, &rcfg5) == 0);
         FILE* mf = fopen("/tmp/skill_exec_root/skill_env.sh", "w");
         assert(mf);
-        const char* body = "printf '%s' \"$MY_TEST_VAR\"\n";
+        const char* body = "printf 'P=%s;L=%s;M=%s' \"$PATH\" \"$LD_PRELOAD\" \"$MY_TEST_VAR\"\n";
         assert(fwrite(body, 1, strlen(body), mf) == strlen(body));
         fclose(mf);
         out = NULL;
         rc = csilk_skill_exec_local(sk, "bin/sh", "skill_env.sh", 0, &out);
         assert(rc == 0);
-        assert(out && strstr(out, "hello_env"));
+        assert(out && strstr(out, "P=/usr/bin:/bin;L=;M=hello_env"));
         free(out);
         unlink("/tmp/skill_exec_root/skill_env.sh");
         csilk_skill_exec_cfg_t ocfg4 = {
             .root = "/", .timeout_ms = 5000, .max_output_bytes = 1024, .env = NULL};
         assert(csilk_ai_skill_set_exec_cfg(sk, &ocfg4) == 0);
+    }
+
+    /* 9b. Control bytes (0x01, 0x07, 0x1b) must be JSON-escaped. */
+    {
+        csilk_skill_exec_cfg_t rcfg_ctrl = {.root = (char*)"/tmp/skill_exec_root",
+                                            .timeout_ms = 5000,
+                                            .max_output_bytes = 1024,
+                                            .env = NULL};
+        assert(csilk_ai_skill_set_exec_cfg(sk, &rcfg_ctrl) == 0);
+        FILE* mf = fopen("/tmp/skill_exec_root/skill_ctrl.sh", "w");
+        assert(mf);
+        const char* body = "printf 'c\\001\\007\\033z'\n";
+        assert(fwrite(body, 1, strlen(body), mf) == strlen(body));
+        fclose(mf);
+        out = NULL;
+        rc = csilk_skill_exec_local(sk, "bin/sh", "skill_ctrl.sh", 0, &out);
+        assert(rc == 0 && out);
+        csilk_json_t* jc = csilk_json_parse(out);
+        assert(jc && csilk_json_is_object(jc));
+        assert(csilk_json_get_int(jc, "exit_code") == 0);
+        const char* gotc = csilk_json_get_string(jc, "stdout");
+        assert(gotc && gotc[0] == 'c' && gotc[1] == 0x01 && gotc[2] == 0x07 && gotc[3] == 0x1b &&
+               gotc[4] == 'z');
+        csilk_json_free(jc);
+        free(out);
+        unlink("/tmp/skill_exec_root/skill_ctrl.sh");
+        csilk_skill_exec_cfg_t ocfg_ctrl = {
+            .root = "/", .timeout_ms = 5000, .max_output_bytes = 1024, .env = NULL};
+        assert(csilk_ai_skill_set_exec_cfg(sk, &ocfg_ctrl) == 0);
+    }
+
+    /* 9c. Rapid multi-chunk stdout must not hit false poll-count timeout. */
+    {
+        csilk_skill_exec_cfg_t rcfg_fast = {.root = (char*)"/tmp/skill_exec_root",
+                                            .timeout_ms = 500,
+                                            .max_output_bytes = 4096,
+                                            .env = NULL};
+        assert(csilk_ai_skill_set_exec_cfg(sk, &rcfg_fast) == 0);
+        FILE* mf = fopen("/tmp/skill_exec_root/skill_fast.sh", "w");
+        assert(mf);
+        const char* body = "i=0; while [ \"$i\" -lt 20 ]; do printf 'x'; i=$((i + 1)); done\n";
+        assert(fwrite(body, 1, strlen(body), mf) == strlen(body));
+        fclose(mf);
+        out = NULL;
+        rc = csilk_skill_exec_local(sk, "bin/sh", "skill_fast.sh", 500, &out);
+        assert(rc == 0 && out && strstr(out, "\"exit_code\":0"));
+        free(out);
+        unlink("/tmp/skill_exec_root/skill_fast.sh");
+        csilk_skill_exec_cfg_t ocfg_fast = {
+            .root = "/", .timeout_ms = 5000, .max_output_bytes = 1024, .env = NULL};
+        assert(csilk_ai_skill_set_exec_cfg(sk, &ocfg_fast) == 0);
     }
 
     /* 10. NULL sk / NULL out_result → -1. */

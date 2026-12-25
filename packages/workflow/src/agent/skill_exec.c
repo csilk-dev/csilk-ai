@@ -148,6 +148,9 @@ path_resolve_in_root(const char* root, const char* path, char* out, size_t out_s
         return -1;
     }
     const char* base = slash + 1;
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        return -1;
+    }
     *slash = '\0';
 
     char parent_real[PATH_MAX];
@@ -192,6 +195,7 @@ _csilk_skill_apply_sandbox(int flags)
     /* 1. Linux namespaces isolation (if requested).
      * In containerized or unprivileged environments, unshare may return ENOSYS or EPERM.
      * We attempt it gracefully with and without CLONE_NEWUSER. */
+    int ns_ok = 0;
     if (flags & (CSILK_SKILL_SANDBOX_NET | CSILK_SKILL_SANDBOX_PID)) {
         int unshare_flags = 0;
         if (flags & CSILK_SKILL_SANDBOX_NET) {
@@ -200,10 +204,41 @@ _csilk_skill_apply_sandbox(int flags)
         if (flags & CSILK_SKILL_SANDBOX_PID) {
             unshare_flags |= CLONE_NEWPID;
         }
-        if (unshare(unshare_flags) != 0) {
+        if (unshare(unshare_flags) == 0) {
+            ns_ok = 1;
+        }
 #ifdef CLONE_NEWUSER
-            (void)unshare(unshare_flags | CLONE_NEWUSER);
+        else if (unshare(unshare_flags | CLONE_NEWUSER) == 0) {
+            ns_ok = 1;
+        }
 #endif
+        if (!ns_ok && !(flags & (CSILK_SKILL_SANDBOX_SECCOMP | CSILK_SKILL_SANDBOX_NET))) {
+            return -1;
+        }
+    }
+
+    /* When PID namespace isolation succeeded, fork once more so the exec'ed
+     * skill runs as PID 1 inside the new PID namespace while this intermediate
+     * child reaps it and forwards its exit status. */
+    if (ns_ok && (flags & CSILK_SKILL_SANDBOX_PID)) {
+        pid_t gpid = fork();
+        if (gpid < 0) {
+            return -1;
+        }
+        if (gpid > 0) {
+            int gst = 0;
+            while (waitpid(gpid, &gst, 0) < 0) {
+                if (errno != EINTR) {
+                    _exit(1);
+                }
+            }
+            if (WIFEXITED(gst)) {
+                _exit(WEXITSTATUS(gst));
+            }
+            if (WIFSIGNALED(gst)) {
+                _exit(128 + WTERMSIG(gst));
+            }
+            _exit(1);
         }
     }
 
@@ -229,6 +264,11 @@ _csilk_skill_apply_sandbox(int flags)
 
             /* 3.2 Load syscall number */
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
+#if defined(__x86_64__)
+            /* Block x32 ABI syscalls (__X32_SYSCALL_BIT = 0x40000000) to prevent denylist bypass */
+            BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
 
         /* 3.3 Deny network syscalls (EPERM) */
 #ifdef __NR_socket
@@ -348,6 +388,51 @@ _csilk_skill_apply_sandbox(int flags)
 #ifdef __NR_swapoff
             _CSILK_DENY_SYSCALL(swapoff),
 #endif
+#ifdef __NR_process_vm_readv
+            _CSILK_DENY_SYSCALL(process_vm_readv),
+#endif
+#ifdef __NR_process_vm_writev
+            _CSILK_DENY_SYSCALL(process_vm_writev),
+#endif
+#ifdef __NR_pidfd_open
+            _CSILK_DENY_SYSCALL(pidfd_open),
+#endif
+#ifdef __NR_pidfd_getfd
+            _CSILK_DENY_SYSCALL(pidfd_getfd),
+#endif
+#ifdef __NR_move_mount
+            _CSILK_DENY_SYSCALL(move_mount),
+#endif
+#ifdef __NR_fsopen
+            _CSILK_DENY_SYSCALL(fsopen),
+#endif
+#ifdef __NR_fsmount
+            _CSILK_DENY_SYSCALL(fsmount),
+#endif
+#ifdef __NR_setresuid
+            _CSILK_DENY_SYSCALL(setresuid),
+#endif
+#ifdef __NR_setreuid
+            _CSILK_DENY_SYSCALL(setreuid),
+#endif
+#ifdef __NR_setresgid
+            _CSILK_DENY_SYSCALL(setresgid),
+#endif
+#ifdef __NR_setregid
+            _CSILK_DENY_SYSCALL(setregid),
+#endif
+#ifdef __NR_kexec_file_load
+            _CSILK_DENY_SYSCALL(kexec_file_load),
+#endif
+#ifdef __NR_userfaultfd
+            _CSILK_DENY_SYSCALL(userfaultfd),
+#endif
+#ifdef __NR_add_key
+            _CSILK_DENY_SYSCALL(add_key),
+#endif
+#ifdef __NR_keyctl
+            _CSILK_DENY_SYSCALL(keyctl),
+#endif
 
             /* 3.5 Allow normal syscalls */
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -402,6 +487,110 @@ _csilk_skill_apply_sandbox(int flags)
     /* Sandbox requested but this platform/build cannot enforce it: refuse to
      * run rather than silently executing the skill unsandboxed. */
     return flags ? -1 : 0;
+}
+#endif
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+static int
+is_dangerous_env_token(const char* etok)
+{
+    static const char* const k_blocked_keys[] = {
+        "LD_PRELOAD",      "LD_LIBRARY_PATH", "LD_AUDIT",        "LD_DEBUG",
+        "LD_DYNAMIC_WEAK", "LD_ORIGIN_PATH",  "LD_PROFILE",      "LD_USE_LOAD_BIAS",
+        "PATH",            "IFS",             "ENV",             "BASH_ENV",
+        "CDPATH",          "GLOBIGNORE",      "PYTHONPATH",      "PYTHONSTARTUP",
+        "PERL5OPT",        "PERL5LIB",        "RUBYOPT",         "NODE_OPTIONS",
+    };
+    const char* eq = strchr(etok, '=');
+    if (!eq || eq == etok) {
+        return 1;
+    }
+    size_t klen = (size_t)(eq - etok);
+    if ((klen >= 5 && strncmp(etok, "DYLD_", 5) == 0) ||
+        (klen >= 3 && strncmp(etok, "LD_", 3) == 0)) {
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(k_blocked_keys) / sizeof(k_blocked_keys[0]); i++) {
+        if (strlen(k_blocked_keys[i]) == klen && strncmp(etok, k_blocked_keys[i], klen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+monotonic_elapsed_ms(const struct timespec* start)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    long sec_diff = now.tv_sec - start->tv_sec;
+    long nsec_diff = now.tv_nsec - start->tv_nsec;
+    long ms = sec_diff * 1000L + nsec_diff / 1000000L;
+    return ms < 0 ? 0 : (ms > INT_MAX ? INT_MAX : (int)ms);
+}
+
+static void
+json_append_escaped(char** p, size_t* rem, const char* data, size_t len)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len && *rem > 1; i++) {
+        unsigned char c = (unsigned char)data[i];
+        const char*   rep = NULL;
+        switch (c) {
+        case '"':
+            rep = "\\\"";
+            break;
+        case '\\':
+            rep = "\\\\";
+            break;
+        case '\b':
+            rep = "\\b";
+            break;
+        case '\f':
+            rep = "\\f";
+            break;
+        case '\n':
+            rep = "\\n";
+            break;
+        case '\r':
+            rep = "\\r";
+            break;
+        case '\t':
+            rep = "\\t";
+            break;
+        default:
+            break;
+        }
+        if (rep) {
+            if (*rem > 2) {
+                (*p)[0] = rep[0];
+                (*p)[1] = rep[1];
+                *p += 2;
+                *rem -= 2;
+            } else {
+                break;
+            }
+        } else if (c < 0x20U) {
+            if (*rem > 6) {
+                (*p)[0] = '\\';
+                (*p)[1] = 'u';
+                (*p)[2] = '0';
+                (*p)[3] = '0';
+                (*p)[4] = hex[(c >> 4U) & 0x0FU];
+                (*p)[5] = hex[c & 0x0FU];
+                *p += 6;
+                *rem -= 6;
+            } else {
+                break;
+            }
+        } else {
+            **p = (char)c;
+            (*p)++;
+            (*rem)--;
+        }
+    }
 }
 #endif
 
@@ -483,7 +672,9 @@ csilk_skill_exec_local(
         char* saveptr_env = NULL;
         char* etok = strtok_r(s_env_tokens, " ", &saveptr_env);
         while (etok && envc < 63) {
-            envp[envc++] = etok;
+            if (!is_dangerous_env_token(etok)) {
+                envp[envc++] = etok;
+            }
             etok = strtok_r(NULL, " ", &saveptr_env);
         }
     }
@@ -578,21 +769,20 @@ csilk_skill_exec_local(
         return -1;
     }
 
-    int       total = 0;
-    int       truncated = 0;
-    int       timed_out = 0;
-    int       elapsed_ms = 0;
-    int       status = 0;
-    int       done = 0;
-    const int poll_ms = 20;
+    int             total = 0;
+    int             truncated = 0;
+    int             timed_out = 0;
+    int             status = 0;
+    int             done = 0;
+    const int       poll_ms = 20;
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
     while (!done) {
         /* poll() with a bounded timeout: returns immediately when data is
          * available (fast path for short-output children), or wakes at the
-         * poll deadline to re-check the wall-clock budget and the child's
-         * exit (fast path for silent children like `sleep`).  This fixes
-         * the original blocking-read deadlock (a silent child held the
-         * pipe open forever, stalling past any timeout) while avoiding
-         * the 20ms poll-window race that dropped small outputs. */
+         * poll deadline to re-check the monotonic wall-clock budget and the
+         * child's exit (fast path for silent children like `sleep`). */
+        int elapsed_ms = monotonic_elapsed_ms(&start_ts);
         int remaining = timeout - elapsed_ms;
         if (remaining <= 0) {
             kill(pid, SIGKILL);
@@ -605,7 +795,6 @@ csilk_skill_exec_local(
         }
         struct pollfd pfd = {.fd = pipefd[0], .events = POLLIN};
         int           prc = poll(&pfd, 1, remaining > poll_ms ? poll_ms : remaining);
-        elapsed_ms += (remaining > poll_ms) ? poll_ms : remaining;
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -640,9 +829,8 @@ csilk_skill_exec_local(
                 done = 1;
                 break;
             }
-            while (elapsed_ms < timeout) {
+            while (monotonic_elapsed_ms(&start_ts) < timeout) {
                 usleep((long)poll_ms * 1000);
-                elapsed_ms += poll_ms;
                 r = waitpid(pid, &status, WNOHANG);
                 if (r == pid) {
                     done = 1;
@@ -710,8 +898,9 @@ csilk_skill_exec_local(
         exit_code = -1;
     }
 
-    /* Build JSON envelope. */
-    size_t osize = (size_t)total * 2 + strlen(sk->meta.name) + 64;
+    /* Build JSON envelope with full RFC 8259 control-byte escaping. */
+    size_t name_len = strlen(sk->meta.name);
+    size_t osize = (size_t)total * 6 + name_len * 6 + 128;
     char*  result = malloc(osize);
     if (!result) {
         free(output);
@@ -721,43 +910,18 @@ csilk_skill_exec_local(
     }
     char*  p = result;
     size_t rem = osize;
-    rem -= (size_t)snprintf(p, rem, "{\"skill\":\"%s\",\"stdout\":\"", sk->meta.name);
-    p += osize - rem;
-    rem = osize - (p - result);
-    for (int i = 0; i < total && rem > 2; i++) {
-        char        c = output[i];
-        const char* rep = NULL;
-        switch (c) {
-        case '"':
-            rep = "\\\"";
-            break;
-        case '\\':
-            rep = "\\\\";
-            break;
-        case '\n':
-            rep = "\\n";
-            break;
-        case '\r':
-            rep = "\\r";
-            break;
-        case '\t':
-            rep = "\\t";
-            break;
-        default:
-            break;
-        }
-        if (rep) {
-            size_t rl = strlen(rep);
-            if (rem > rl + 1) {
-                memcpy(p, rep, rl);
-                p += rl;
-                rem -= rl;
-            }
-        } else {
-            *p++ = c;
-            rem--;
-        }
+    int    hdr = snprintf(p, rem, "{\"skill\":\"");
+    if (hdr > 0 && (size_t)hdr < rem) {
+        p += hdr;
+        rem -= (size_t)hdr;
     }
+    json_append_escaped(&p, &rem, sk->meta.name, name_len);
+    int mid = snprintf(p, rem, "\",\"stdout\":\"");
+    if (mid > 0 && (size_t)mid < rem) {
+        p += mid;
+        rem -= (size_t)mid;
+    }
+    json_append_escaped(&p, &rem, output, (size_t)total);
     snprintf(
         p, rem, "\",\"exit_code\":%d,\"truncated\":%s}", exit_code, truncated ? "true" : "false");
 
