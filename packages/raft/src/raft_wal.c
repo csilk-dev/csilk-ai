@@ -49,6 +49,9 @@ raft_pick_election_timeout(csilk_raft_node_t* node)
         return min_ms;
     }
     uint64_t span = max_ms - min_ms + 1ULL;
+    if (span == 0 || span > UINT32_MAX) {
+        span = UINT32_MAX; /* never a zero modulus */
+    }
     return min_ms + (uint64_t)(raft_xorshift32(&node->rng_state) % (uint32_t)span);
 }
 
@@ -353,11 +356,19 @@ _raft_wal_flush_locked(csilk_raft_node_t* node)
     return _csilk_raft_wal_sync(&node->wal_store);
 }
 
+/* Largest payload a single entry can have and still fit one AppendEntries
+ * UDP datagram. Larger entries were accepted into the WAL but could never be
+ * replicated, stalling replication of that entry and everything after it. */
+#define RAFT_MAX_REPLICABLE_ENTRY                                                                 \
+    (CSILK_RAFT_RPC_MAX_PACKET - sizeof(csilk_raft_hdr_t) - sizeof(csilk_raft_ae_req_t) -        \
+     (sizeof(uint64_t) * 2U + sizeof(uint32_t)))
+
 int
 _raft_wal_append_locked(
     csilk_raft_node_t* node, uint64_t term, const uint8_t* data, size_t len, uint64_t* out_index)
 {
-    if (!node || (len > 0 && !data) || len > CSILK_RAFT_MAX_FRAME_DATA) {
+    if (!node || (len > 0 && !data) || len > CSILK_RAFT_MAX_FRAME_DATA ||
+        len > RAFT_MAX_REPLICABLE_ENTRY) {
         return -1;
     }
 

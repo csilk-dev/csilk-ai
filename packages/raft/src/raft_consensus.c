@@ -48,6 +48,11 @@ _raft_pick_timeout_locked(csilk_raft_node_t* node)
         return min_ms;
     }
     uint64_t span = max_ms - min_ms + 1ULL;
+    /* Keep the modulus in [1, UINT32_MAX]: a span that truncates to 0 in
+     * 32 bits (or wraps to 0) would be a division by zero. */
+    if (span == 0 || span > UINT32_MAX) {
+        span = UINT32_MAX;
+    }
     return min_ms + (uint64_t)(raft_rng_next(&node->rng_state) % (uint32_t)span);
 }
 
@@ -147,6 +152,11 @@ raft_send_packet_locked(csilk_raft_node_t* node,
 static int
 raft_step_down_locked(csilk_raft_node_t* node, uint64_t new_term)
 {
+    /* A peer advertising UINT64_MAX would make the next election's term++
+     * wrap to 0: never adopt it. */
+    if (new_term == UINT64_MAX) {
+        return -1;
+    }
     uint64_t          old_term = node->current_term;
     csilk_raft_role_t old_role = node->role;
     char              old_vote[sizeof(node->voted_for)];
@@ -506,6 +516,9 @@ raft_become_leader_locked(csilk_raft_node_t* node)
 void
 _raft_start_election_locked(csilk_raft_node_t* node, uint64_t now_ms)
 {
+    if (node->current_term == UINT64_MAX) {
+        return; /* term space exhausted; never wrap */
+    }
     uint64_t          old_term = node->current_term;
     csilk_raft_role_t old_role = node->role;
     char              old_vote[sizeof(node->voted_for)];
@@ -727,6 +740,28 @@ raft_handle_ae_req_locked(csilk_raft_node_t* node,
         goto send_reply;
     }
 
+    /* Entry indices are implied by prev_log_index; the wire index field is
+     * only cross-checked. Guard the arithmetic against wrap-around. */
+    if (entry_count > 0 && req.prev_log_index > UINT64_MAX - (uint64_t)entry_count) {
+        goto send_reply;
+    }
+    for (size_t i = 0; i < entry_count; i++) {
+        uint64_t expected = req.prev_log_index + 1ULL + (uint64_t)i;
+        if (entries[i].index != 0 && entries[i].index != expected) {
+            goto send_reply; /* inconsistent batch: never append out of place */
+        }
+    }
+
+    /* prev_log_index inside our compacted prefix: the term check below is
+     * skipped, so verify the batch agrees with our snapshot base instead. */
+    if (req.prev_log_index < node->log_base_index) {
+        uint64_t off = node->log_base_index - req.prev_log_index; /* 1-based */
+        if (off <= (uint64_t)entry_count && entries[off - 1U].term != node->log_base_term) {
+            resp.conflict_index = node->log_base_index + 1ULL;
+            goto send_reply;
+        }
+    }
+
     if (req.prev_log_index >= node->log_base_index && req.prev_log_index > 0) {
         uint64_t local_prev_term = _raft_log_term_at_locked(node, req.prev_log_index);
         if (local_prev_term != req.prev_log_term) {
@@ -742,10 +777,7 @@ raft_handle_ae_req_locked(csilk_raft_node_t* node,
     }
 
     for (size_t i = 0; i < entry_count; i++) {
-        uint64_t idx = entries[i].index;
-        if (idx == 0) {
-            idx = req.prev_log_index + 1ULL + (uint64_t)i;
-        }
+        uint64_t idx = req.prev_log_index + 1ULL + (uint64_t)i;
         if (idx <= node->log_base_index) {
             continue;
         }
@@ -840,6 +872,11 @@ raft_handle_ae_resp_locked(csilk_raft_node_t*        node,
         } else if (peer->next_index > 1) {
             peer->next_index--;
         }
+        /* A delayed/out-of-order rejection must not rewind progress the
+         * follower already acknowledged. */
+        if (peer->next_index <= peer->match_index) {
+            peer->next_index = peer->match_index + 1ULL;
+        }
         if (peer->next_index <= node->log_base_index) {
             peer->snapshot_offset = 0;
         }
@@ -847,16 +884,24 @@ raft_handle_ae_resp_locked(csilk_raft_node_t*        node,
 }
 
 static void
-raft_handle_is_req_locked(csilk_raft_node_t* node,
-                          const uint8_t*     payload,
-                          size_t             payload_len,
-                          uint8_t*           out_reply,
-                          size_t             out_cap,
-                          size_t*            out_reply_len)
+raft_handle_is_req_locked(csilk_raft_node_t*        node,
+                          const uint8_t*            payload,
+                          size_t                    payload_len,
+                          const struct sockaddr_in* src_addr,
+                          uint8_t*                  out_reply,
+                          size_t                    out_cap,
+                          size_t*                   out_reply_len)
 {
     csilk_raft_is_req_t req;
     const uint8_t*      chunk = NULL;
     if (_raft_rpc_decode_is_req(payload, payload_len, &req, &chunk) != 0) {
+        return;
+    }
+
+    /* InstallSnapshot replaces the whole state machine: only accept it from
+     * a known cluster peer (when peers are configured). Chunk geometry is
+     * validated below before any byte is copied. */
+    if (node->peer_count > 0 && !raft_find_peer_locked(node, req.leader_id, src_addr)) {
         return;
     }
 
@@ -916,10 +961,19 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
         node->snap_rx_index = 0;
         node->snap_rx_term = 0;
 
-        node->snap_rx_buf = malloc((size_t)req.total_len);
+        /* Allocate incrementally as chunks arrive instead of trusting the
+         * advertised total_len up front (a single spoofed packet could
+         * otherwise force a 64 MiB allocation). */
+        size_t first = req.chunk_len > CSILK_RAFT_SNAPSHOT_CHUNK_SIZE ? (size_t)req.chunk_len
+                                                                      : CSILK_RAFT_SNAPSHOT_CHUNK_SIZE;
+        if ((uint64_t)first > req.total_len) {
+            first = (size_t)req.total_len;
+        }
+        node->snap_rx_buf = malloc(first);
         if (!node->snap_rx_buf) {
             goto send_reply;
         }
+        node->snap_rx_cap = first;
         node->snap_rx_total = (size_t)req.total_len;
         node->snap_rx_index = req.last_included_index;
         node->snap_rx_term = req.last_included_term;
@@ -934,6 +988,20 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
     }
 
     if (req.chunk_len > 0 && chunk) {
+        size_t need = (size_t)req.offset + (size_t)req.chunk_len;
+        if (need > node->snap_rx_cap) {
+            size_t new_cap = node->snap_rx_cap ? node->snap_rx_cap : CSILK_RAFT_SNAPSHOT_CHUNK_SIZE;
+            while (new_cap < need) {
+                new_cap = (new_cap > node->snap_rx_total / 2U) ? node->snap_rx_total : new_cap * 2U;
+            }
+            uint8_t* grown = realloc(node->snap_rx_buf, new_cap);
+            if (!grown) {
+                resp.next_offset = (uint64_t)node->snap_rx_received;
+                goto send_reply;
+            }
+            node->snap_rx_buf = grown;
+            node->snap_rx_cap = new_cap;
+        }
         memcpy(node->snap_rx_buf + req.offset, chunk, req.chunk_len);
         node->snap_rx_received += req.chunk_len;
     }
@@ -1063,7 +1131,8 @@ _raft_handle_rpc_packet(csilk_raft_node_t*        node,
         raft_handle_ae_resp_locked(node, payload, payload_len, src_addr);
         break;
     case CSILK_RAFT_MSG_INSTALL_SNAPSHOT_REQ:
-        raft_handle_is_req_locked(node, payload, payload_len, out_reply, out_cap, &local_reply_len);
+        raft_handle_is_req_locked(
+            node, payload, payload_len, src_addr, out_reply, out_cap, &local_reply_len);
         break;
     case CSILK_RAFT_MSG_INSTALL_SNAPSHOT_RESP:
         raft_handle_is_resp_locked(node, payload, payload_len, src_addr);

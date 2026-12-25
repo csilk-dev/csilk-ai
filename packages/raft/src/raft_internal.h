@@ -216,6 +216,7 @@ struct csilk_raft_node_s {
     uint64_t snapshot_last_term;
 
     uint8_t* snap_rx_buf;
+    size_t   snap_rx_cap; /* bytes allocated in snap_rx_buf (grows with chunks) */
     size_t   snap_rx_total;
     size_t   snap_rx_received;
     uint64_t snap_rx_index;

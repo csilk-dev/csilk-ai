@@ -882,7 +882,15 @@ csilk_raft_change_membership_wait(csilk_raft_node_t* node,
         }
     }
 
-    int res = (node->membership.state == CSILK_RAFT_CONF_STABLE) ? 0 : -1;
+    /* STABLE alone is not success: truncating an uncommitted C_old,new also
+     * returns the node to STABLE. Require the requested change to actually be
+     * reflected in the committed configuration. */
+    int res = -1;
+    if (node->membership.state == CSILK_RAFT_CONF_STABLE) {
+        int present = _raft_find_node_info(
+                          node->membership.old_nodes, node->membership.old_count, peer_id) != NULL;
+        res = (is_add ? present : !present) ? 0 : -1;
+    }
     csilk_mutex_unlock(&node->mutex);
     return res;
 }

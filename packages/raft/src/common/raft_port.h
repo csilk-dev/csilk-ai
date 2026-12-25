@@ -22,25 +22,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
-static int _raft_wsa_refcount = 0;
-
-static inline int
-csilk_raft_wsa_init(void)
-{
-    if (_raft_wsa_refcount++ == 0) {
-        WSADATA wsa;
-        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? 0 : -1;
-    }
-    return 0;
-}
-
-static inline void
-csilk_raft_wsa_cleanup(void)
-{
-    if (_raft_wsa_refcount > 0 && --_raft_wsa_refcount == 0) {
-        WSACleanup();
-    }
-}
+/* Winsock initialisation lives in raft_transport.c (one process-wide
+ * csilk_once guarded WSAStartup) instead of a per-translation-unit static
+ * refcount in this header. */
 
 static inline void
 csilk_raft_close_socket(int fd)
@@ -95,17 +79,6 @@ csilk_raft_set_reuseaddr(int fd)
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
-
-static inline int
-csilk_raft_wsa_init(void)
-{
-    return 0;
-}
-
-static inline void
-csilk_raft_wsa_cleanup(void)
-{
-}
 
 static inline void
 csilk_raft_close_socket(int fd)

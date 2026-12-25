@@ -58,8 +58,18 @@ _raft_rpc_encode_rv_req(const csilk_raft_rv_req_t* req, uint8_t* out_buf, size_t
     if (!req || !out_buf || out_cap < sizeof(csilk_raft_rv_req_t)) {
         return -1;
     }
-    memcpy(out_buf, req, sizeof(*req));
-    return (int)sizeof(*req);
+    /* Rebuild the wire struct field by field from a zeroed copy so compiler
+     * padding never carries uninitialized stack bytes onto the network. */
+    csilk_raft_rv_req_t w;
+    memset(&w, 0, sizeof(w));
+    w.term = req->term;
+    w.candidate_id = req->candidate_id;
+    w.last_log_index = req->last_log_index;
+    w.last_log_term = req->last_log_term;
+    memcpy(w.candidate_str, req->candidate_str, sizeof(w.candidate_str));
+    w.candidate_str[sizeof(w.candidate_str) - 1] = '\0';
+    memcpy(out_buf, &w, sizeof(w));
+    return (int)sizeof(w);
 }
 
 int
@@ -79,8 +89,13 @@ _raft_rpc_encode_rv_resp(const csilk_raft_rv_resp_t* resp, uint8_t* out_buf, siz
     if (!resp || !out_buf || out_cap < sizeof(csilk_raft_rv_resp_t)) {
         return -1;
     }
-    memcpy(out_buf, resp, sizeof(*resp));
-    return (int)sizeof(*resp);
+    csilk_raft_rv_resp_t w;
+    memset(&w, 0, sizeof(w));
+    w.term = resp->term;
+    w.voter_id = resp->voter_id;
+    w.vote_granted = resp->vote_granted;
+    memcpy(out_buf, &w, sizeof(w));
+    return (int)sizeof(w);
 }
 
 int
@@ -107,7 +122,13 @@ _raft_rpc_encode_ae_req(const csilk_raft_ae_req_t*    req,
         return -1;
     }
 
-    csilk_raft_ae_req_t wire_req = *req;
+    csilk_raft_ae_req_t wire_req;
+    memset(&wire_req, 0, sizeof(wire_req));
+    wire_req.term = req->term;
+    wire_req.leader_id = req->leader_id;
+    wire_req.prev_log_index = req->prev_log_index;
+    wire_req.prev_log_term = req->prev_log_term;
+    wire_req.leader_commit = req->leader_commit;
     wire_req.entry_count = (uint32_t)entry_count;
     memcpy(out_buf, &wire_req, sizeof(wire_req));
     size_t pos = sizeof(wire_req);
@@ -120,7 +141,8 @@ _raft_rpc_encode_ae_req(const csilk_raft_ae_req_t*    req,
         }
         uint32_t data_len = (uint32_t)entries[i].len;
         size_t   ent_hdr_sz = sizeof(idx) + sizeof(term) + sizeof(data_len);
-        if (pos + ent_hdr_sz + data_len > out_cap) {
+        /* Subtraction form: pos + hdr + data_len can wrap a 32-bit size_t. */
+        if (out_cap - pos < ent_hdr_sz || (size_t)data_len > out_cap - pos - ent_hdr_sz) {
             return -1;
         }
         if (data_len > 0 && !entries[i].data) {
@@ -232,8 +254,16 @@ _raft_rpc_encode_ae_resp(const csilk_raft_ae_resp_t* resp, uint8_t* out_buf, siz
     if (!resp || !out_buf || out_cap < sizeof(csilk_raft_ae_resp_t)) {
         return -1;
     }
-    memcpy(out_buf, resp, sizeof(*resp));
-    return (int)sizeof(*resp);
+    csilk_raft_ae_resp_t w;
+    memset(&w, 0, sizeof(w));
+    w.term = resp->term;
+    w.follower_id = resp->follower_id;
+    w.success = resp->success;
+    w.match_index = resp->match_index;
+    w.conflict_index = resp->conflict_index;
+    w.conflict_term = resp->conflict_term;
+    memcpy(out_buf, &w, sizeof(w));
+    return (int)sizeof(w);
 }
 
 int
@@ -262,7 +292,17 @@ _raft_rpc_encode_is_req(const csilk_raft_is_req_t* req,
         return -1;
     }
 
-    memcpy(out_buf, req, sizeof(*req));
+    csilk_raft_is_req_t w;
+    memset(&w, 0, sizeof(w));
+    w.term = req->term;
+    w.leader_id = req->leader_id;
+    w.last_included_index = req->last_included_index;
+    w.last_included_term = req->last_included_term;
+    w.total_len = req->total_len;
+    w.offset = req->offset;
+    w.chunk_len = req->chunk_len;
+    w.done = req->done;
+    memcpy(out_buf, &w, sizeof(w));
     if (req->chunk_len > 0) {
         memcpy(out_buf + sizeof(*req), chunk, req->chunk_len);
     }
@@ -303,8 +343,14 @@ _raft_rpc_encode_is_resp(const csilk_raft_is_resp_t* resp, uint8_t* out_buf, siz
     if (!resp || !out_buf || out_cap < sizeof(csilk_raft_is_resp_t)) {
         return -1;
     }
-    memcpy(out_buf, resp, sizeof(*resp));
-    return (int)sizeof(*resp);
+    csilk_raft_is_resp_t w;
+    memset(&w, 0, sizeof(w));
+    w.term = resp->term;
+    w.follower_id = resp->follower_id;
+    w.next_offset = resp->next_offset;
+    w.success = resp->success;
+    memcpy(out_buf, &w, sizeof(w));
+    return (int)sizeof(w);
 }
 
 int

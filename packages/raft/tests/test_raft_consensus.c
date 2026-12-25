@@ -374,6 +374,161 @@ test_raft_replay_applies_snapshot_before_entries(void)
     printf("test_raft_replay_applies_snapshot_before_entries passed\n");
 }
 
+/* Run one packet through the RPC dispatcher; returns the reply length. */
+static size_t
+feed_packet(csilk_raft_node_t* node, csilk_raft_msg_type_t type, uint64_t term,
+            const uint8_t* body, int blen, uint8_t* reply, size_t reply_cap)
+{
+    static uint8_t pkt[CSILK_RAFT_RPC_MAX_PACKET];
+    assert(blen > 0);
+    assert(_csilk_raft_rpc_encode_hdr(type, term, (uint32_t)blen, pkt, sizeof(pkt)) > 0);
+    memcpy(pkt + sizeof(csilk_raft_hdr_t), body, (size_t)blen);
+    size_t rlen = 0;
+    assert(_raft_handle_rpc_packet(node, pkt, sizeof(csilk_raft_hdr_t) + (size_t)blen, NULL,
+                                   reply, reply_cap, &rlen) == 0);
+    return rlen;
+}
+
+static void
+test_raft_hardening(void)
+{
+    static uint8_t body[CSILK_RAFT_RPC_MAX_PACKET];
+    uint8_t        reply[512];
+
+    /* 1. A timeout span of exactly 2^32 truncated to a zero modulus. */
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 2;
+    cfg.cluster_size = 3;
+    cfg.election_timeout_min_ms = 1;
+    cfg.election_timeout_max_ms = 1ULL << 32;
+    csilk_raft_node_t* n = csilk_raft_node_new(&cfg);
+    assert(n != nullptr);
+    csilk_raft_node_free(n);
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 2;
+    cfg.cluster_size = 3;
+    csilk_raft_node_t* f = csilk_raft_node_new(&cfg);
+    assert(f != nullptr);
+
+    /* 2. AppendEntries whose wire index disagrees with prev_log_index + 1 is
+     *    rejected instead of being appended out of place. */
+    csilk_raft_ae_req_t    ae;
+    csilk_raft_log_entry_t ent;
+    memset(&ae, 0, sizeof(ae));
+    memset(&ent, 0, sizeof(ent));
+    ae.term = 1;
+    ae.leader_id = 1;
+    ae.prev_log_index = 0;
+    ae.entry_count = 1;
+    ent.index = 7; /* should be 1 */
+    ent.term = 1;
+    ent.data = (uint8_t*)"x";
+    ent.len = 1;
+    int blen = _raft_rpc_encode_ae_req(&ae, &ent, 1, body, sizeof(body));
+    size_t rlen = feed_packet(f, CSILK_RAFT_MSG_APPEND_ENTRIES_REQ, 1, body, blen, reply,
+                              sizeof(reply));
+    csilk_raft_ae_resp_t aer;
+    assert(_raft_rpc_decode_ae_resp(reply + sizeof(csilk_raft_hdr_t),
+                                    rlen - sizeof(csilk_raft_hdr_t), &aer) == 0);
+    assert(aer.success == 0);
+    assert(csilk_raft_get_last_log_index(f) == 0);
+
+    /* 3. A term of UINT64_MAX is never adopted (next election would wrap). */
+    csilk_raft_rv_req_t rv;
+    memset(&rv, 0, sizeof(rv));
+    rv.term = UINT64_MAX;
+    rv.candidate_id = 3;
+    snprintf(rv.candidate_str, sizeof(rv.candidate_str), "3");
+    blen = _raft_rpc_encode_rv_req(&rv, body, sizeof(body));
+    rlen = feed_packet(f, CSILK_RAFT_MSG_REQUEST_VOTE_REQ, UINT64_MAX, body, blen, reply,
+                       sizeof(reply));
+    assert(rlen == 0);
+    assert(csilk_raft_get_term(f) == 1);
+
+    /* 4. InstallSnapshot: unknown sender is ignored once peers exist, and a
+     *    huge advertised total_len no longer allocates it all up front. */
+    assert(csilk_raft_node_add_peer(f, "1", "127.0.0.1:65001") == 0);
+    csilk_raft_is_req_t is;
+    uint8_t             chunk[16] = {1, 2, 3};
+    memset(&is, 0, sizeof(is));
+    is.term = 1;
+    is.leader_id = 99; /* not a peer */
+    is.last_included_index = 5;
+    is.last_included_term = 1;
+    is.total_len = 64U * 1024U * 1024U;
+    is.chunk_len = sizeof(chunk);
+    blen = _raft_rpc_encode_is_req(&is, chunk, body, sizeof(body));
+    rlen = feed_packet(f, CSILK_RAFT_MSG_INSTALL_SNAPSHOT_REQ, 1, body, blen, reply,
+                       sizeof(reply));
+    assert(rlen == 0 && f->snap_rx_buf == NULL);
+    is.leader_id = 1;
+    blen = _raft_rpc_encode_is_req(&is, chunk, body, sizeof(body));
+    rlen = feed_packet(f, CSILK_RAFT_MSG_INSTALL_SNAPSHOT_REQ, 1, body, blen, reply,
+                       sizeof(reply));
+    assert(rlen > 0);
+    assert(f->snap_rx_buf != NULL && f->snap_rx_cap < f->snap_rx_total);
+    csilk_raft_node_free(f);
+
+    /* 5. A stale rejection must not rewind a peer below match_index + 1. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 1;
+    cfg.cluster_size = 3;
+    csilk_raft_node_t* l = csilk_raft_node_new(&cfg);
+    assert(l != nullptr);
+    assert(csilk_raft_node_add_peer(l, "2", "127.0.0.1:65002") == 0);
+    csilk_mutex_lock(&l->mutex);
+    l->role = CSILK_RAFT_ROLE_LEADER;
+    l->peers[0].match_index = 5;
+    l->peers[0].next_index = 6;
+    csilk_mutex_unlock(&l->mutex);
+    csilk_raft_ae_resp_t stale;
+    memset(&stale, 0, sizeof(stale));
+    stale.term = 1;
+    stale.follower_id = 2;
+    stale.success = 0;
+    stale.conflict_index = 2;
+    blen = _raft_rpc_encode_ae_resp(&stale, body, sizeof(body));
+    (void)feed_packet(l, CSILK_RAFT_MSG_APPEND_ENTRIES_RESP, 1, body, blen, reply,
+                      sizeof(reply));
+    assert(l->peers[0].next_index == 6);
+    csilk_raft_node_free(l);
+
+    /* 6. Encoders never leak struct padding onto the wire. */
+    csilk_raft_ae_resp_t dirty;
+    csilk_raft_ae_resp_t clean;
+    memset(&dirty, 0xAB, sizeof(dirty));
+    memset(&clean, 0, sizeof(clean));
+    dirty.term = clean.term = 9;
+    dirty.follower_id = clean.follower_id = 3;
+    dirty.success = clean.success = 1;
+    dirty.match_index = clean.match_index = 4;
+    dirty.conflict_index = clean.conflict_index = 0;
+    dirty.conflict_term = clean.conflict_term = 0;
+    uint8_t wire[sizeof(csilk_raft_ae_resp_t)];
+    assert(_raft_rpc_encode_ae_resp(&dirty, wire, sizeof(wire)) == (int)sizeof(wire));
+    assert(memcmp(wire, &clean, sizeof(wire)) == 0);
+
+    /* 7. A peerless node of a 3-node cluster does not self-elect on start,
+     *    but its transport still runs so it can receive RPCs. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 4;
+    cfg.cluster_size = 3;
+    csilk_raft_node_t* j = csilk_raft_node_new(&cfg);
+    assert(j != nullptr);
+    assert(csilk_raft_node_listen(j, "127.0.0.1:0") == 0);
+    assert(csilk_raft_node_start(j) == 0);
+    assert(csilk_raft_get_role(j) == CSILK_RAFT_ROLE_FOLLOWER);
+    csilk_mutex_lock(&j->mutex);
+    int running = j->transport_running;
+    csilk_mutex_unlock(&j->mutex);
+    assert(running == 1);
+    csilk_raft_node_free(j);
+
+    printf("test_raft_hardening passed\n");
+}
+
 int
 main(void)
 {
@@ -384,6 +539,7 @@ main(void)
     test_raft_relisten_with_running_transport();
     test_raft_apply_delivers_every_entry_in_order();
     test_raft_replay_applies_snapshot_before_entries();
+    test_raft_hardening();
     printf("All test_raft_consensus tests passed successfully!\n");
     return 0;
 }

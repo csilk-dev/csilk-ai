@@ -32,7 +32,9 @@ rm_rf_dir(const char* dir)
 static void
 test_raft_wal_in_memory(void)
 {
-    csilk_raft_config_t cfg = {.node_id = 1, .cluster_size = 3};
+    /* A node only self-elects on start() in a genuine single-node cluster
+     * (a peerless node of a larger cluster must wait as a follower). */
+    csilk_raft_config_t cfg = {.node_id = 1, .cluster_size = 1};
 
     csilk_raft_node_t* node = csilk_raft_node_new(&cfg);
     assert(node != NULL);

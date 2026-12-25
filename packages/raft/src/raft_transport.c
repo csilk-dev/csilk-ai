@@ -25,6 +25,50 @@
 #include "raft_internal.h"
 #include "common/raft_port.h"
 
+/* Max datagrams handled per poll wake-up before timers/stop are re-checked,
+ * so a UDP flood cannot starve heartbeats, elections or shutdown. */
+#define RAFT_MAX_PACKETS_PER_WAKE 64
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+static csilk_once_t g_raft_wsa_once = CSILK_ONCE_INIT;
+static int          g_raft_wsa_rc = -1;
+
+static void
+raft_wsa_startup_once(void)
+{
+    WSADATA wsa;
+    g_raft_wsa_rc = WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? 0 : -1;
+}
+#endif
+
+/* Process-wide Winsock initialisation (no-op on POSIX). 0 on success. */
+static int
+raft_wsa_ensure(void)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    csilk_once(&g_raft_wsa_once, raft_wsa_startup_once);
+    return g_raft_wsa_rc;
+#else
+    return 0;
+#endif
+}
+
+/* Take exclusive ownership of joining the transport thread. Clearing
+ * transport_running under the lock BEFORE joining guarantees that two
+ * concurrent stop()/listen() calls never join the same thread handle. */
+static int
+raft_claim_transport_locked(csilk_raft_node_t* node, csilk_thread_t* out_thread)
+{
+    if (!node->transport_running) {
+        return 0;
+    }
+    *out_thread = node->transport_thread;
+    node->transport_running = 0;
+    node->transport_stop = 1;
+    csilk_cond_broadcast(&node->commit_cond);
+    return 1;
+}
+
 int
 _raft_parse_host_port(const char* addr_str, char* out_host, size_t host_cap, uint16_t* out_port)
 {
@@ -118,7 +162,13 @@ raft_transport_loop(void* arg)
         if (fd >= 0) {
             int prc = csilk_raft_poll_one(fd, 10);
             if (prc > 0) {
-                for (;;) {
+                for (int pk = 0; pk < RAFT_MAX_PACKETS_PER_WAKE; pk++) {
+                    csilk_mutex_lock(&node->mutex);
+                    int stop_now = node->transport_stop;
+                    csilk_mutex_unlock(&node->mutex);
+                    if (stop_now) {
+                        break;
+                    }
                     struct sockaddr_in src_addr = {0};
                     socklen_t          slen = sizeof(src_addr);
                     ssize_t            n = recvfrom(fd,
@@ -257,7 +307,9 @@ csilk_raft_node_listen(csilk_raft_node_t* node, const char* bind_addr)
         return -1;
     }
 
-    csilk_raft_wsa_init();
+    if (raft_wsa_ensure() != 0) {
+        return -1;
+    }
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return -1;
@@ -284,16 +336,12 @@ csilk_raft_node_listen(csilk_raft_node_t* node, const char* bind_addr)
      * and still holds a stale copy of that fd outside the lock, closing it
      * underneath would let it poll/recv/send on a number that the OS may
      * reuse. Stop and join the transport BEFORE closing or swapping listen_fd. */
-    int rebind_transport_running = node->transport_running;
+    csilk_thread_t old_thread;
+    int            rebind_transport_running = raft_claim_transport_locked(node, &old_thread);
     if (rebind_transport_running) {
-        node->transport_stop = 1;
-        node->started = 0;
-        csilk_cond_broadcast(&node->commit_cond);
         csilk_mutex_unlock(&node->mutex);
-        (void)csilk_thread_join(&node->transport_thread);
-
+        (void)csilk_thread_join(&old_thread);
         csilk_mutex_lock(&node->mutex);
-        node->transport_running = 0;
         node->transport_stop = 0;
     }
     if (node->listen_fd >= 0) {
@@ -352,16 +400,27 @@ csilk_raft_node_start(csilk_raft_node_t* node)
     node->last_heartbeat_time = now;
     node->election_timeout_ms = _raft_pick_timeout_locked(node);
 
-    if (node->peer_count == 0) {
+    if (node->peer_count == 0 && node->config.cluster_size <= 1) {
+        /* Only a genuine single-node cluster self-elects. A node started
+         * without peers in a larger cluster (e.g. one about to be added via
+         * C_old,new) must wait as a follower. The self-vote is persisted
+         * with the term so the same term can never grant another vote. */
         uint64_t prev_term = node->current_term;
+        char     prev_vote[sizeof(node->voted_for)];
+        memcpy(prev_vote, node->voted_for, sizeof(prev_vote));
         node->current_term++;
+        snprintf(node->voted_for, sizeof(node->voted_for), "%u", node->config.node_id);
         if (_raft_wal_save_meta_locked(node) != 0) {
             node->current_term = prev_term;
+            memcpy(node->voted_for, prev_vote, sizeof(prev_vote));
             csilk_mutex_unlock(&node->mutex);
             return -1;
         }
         node->role = CSILK_RAFT_ROLE_LEADER;
-    } else if (node->listen_fd >= 0 && !node->transport_running) {
+    }
+    /* Run the transport whenever a socket is bound, including for nodes with
+     * no peers yet: they must still receive RPCs (e.g. a joining node). */
+    if (node->listen_fd >= 0 && !node->transport_running) {
         node->transport_stop = 0;
         if (csilk_thread_create(&node->transport_thread, raft_transport_loop, node) == 0) {
             node->transport_running = 1;
@@ -382,8 +441,8 @@ csilk_raft_node_stop(csilk_raft_node_t* node)
     }
 
     csilk_mutex_lock(&node->mutex);
-    int            was_running = node->transport_running;
-    csilk_thread_t tid = node->transport_thread;
+    csilk_thread_t tid;
+    int            was_running = raft_claim_transport_locked(node, &tid);
     node->transport_stop = 1;
     node->started = 0;
     csilk_cond_broadcast(&node->commit_cond);
@@ -394,7 +453,6 @@ csilk_raft_node_stop(csilk_raft_node_t* node)
     }
 
     csilk_mutex_lock(&node->mutex);
-    node->transport_running = 0;
     if (node->listen_fd >= 0) {
         csilk_raft_close_socket(node->listen_fd);
         node->listen_fd = -1;
@@ -455,7 +513,8 @@ csilk_raft_replicate_wait(csilk_raft_node_t* node,
     }
 
     uint64_t target_idx = 0;
-    if (_raft_wal_append_locked(node, node->current_term, data, len, &target_idx) != 0) {
+    uint64_t append_term = node->current_term;
+    if (_raft_wal_append_locked(node, append_term, data, len, &target_idx) != 0) {
         csilk_mutex_unlock(&node->mutex);
         return -1;
     }
@@ -494,7 +553,13 @@ csilk_raft_replicate_wait(csilk_raft_node_t* node,
         }
     }
 
-    int ok = (node->commit_index >= target_idx) ? 0 : -1;
+    /* Committed only if the entry at target_idx is still OUR entry: after a
+     * leadership change another leader may have overwritten and committed a
+     * different entry at the same index. */
+    int ok = (node->commit_index >= target_idx &&
+              _raft_log_term_at_locked(node, target_idx) == append_term)
+                 ? 0
+                 : -1;
     if (ok == 0 && out_index) {
         *out_index = target_idx;
     }
