@@ -20,8 +20,11 @@
 extern const csilk_vector_db_driver_t csilk_hnsw_driver;
 
 /** @brief Allocate a csilk_vector_db_t around an already-constructed HNSW
- *  index, tagging it with the HNSW driver.  Returns NULL on OOM (in which
- *  case the caller still owns @p hnsw_state and must free it). */
+ *  index, tagging it with the HNSW driver.
+ *
+ *  Ownership of @p hnsw_state is always transferred: on success it belongs to
+ *  the returned handle, and on OOM it is freed here before NULL is returned.
+ *  Callers must therefore never free @p hnsw_state after calling this. */
 csilk_vector_db_t*
 _csilk_vector_embedded_new(void* hnsw_state);
 

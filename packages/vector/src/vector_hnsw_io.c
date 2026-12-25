@@ -17,7 +17,9 @@
 #include <sys/mman.h>
 #endif
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
 #include <windows.h>
@@ -151,15 +153,86 @@ typedef struct {
     uint64_t neighbor_offset; /* byte offset relative to graph_offset */
 } csilk_hnsw_node_meta_v2_t;
 
+/* Portable 64-bit seek / size helpers: `long` is 32-bit on Windows (LLP64)
+ * and on 32-bit POSIX, so plain fseek()/fstat() break on snapshots > 2 GiB. */
+static int
+hnsw_fseek64(FILE* fp, uint64_t off)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (off > (uint64_t)INT64_MAX) {
+        return -1;
+    }
+    return _fseeki64(fp, (__int64)off, SEEK_SET);
+#else
+    if ((off_t)off < 0 || (uint64_t)(off_t)off != off) {
+        return -1;
+    }
+    return fseeko(fp, (off_t)off, SEEK_SET);
+#endif
+}
+
+static int
+hnsw_file_len(FILE* fp, uint64_t* out)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    struct _stat64 st;
+    if (_fstat64(_fileno(fp), &st) != 0 || st.st_size < 0) {
+        return -1;
+    }
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || st.st_size < 0) {
+        return -1;
+    }
+#endif
+    *out = (uint64_t)st.st_size;
+    return 0;
+}
+
+/* Validate tuning parameters read from an untrusted snapshot header. M < 2
+ * makes the level multiplier 1/ln(M) infinite, and unbounded ef values turn
+ * into multi-GiB heap allocations at query/insert time. */
+static bool
+hnsw_params_valid(uint32_t m, uint32_t ef_c, uint32_t ef_s)
+{
+    return m >= 2 && m <= HNSW_MAX_M && ef_c >= 1 && ef_c <= HNSW_MAX_EF && ef_s >= 1 &&
+           ef_s <= HNSW_MAX_EF;
+}
+
+/* A doc_id entry is valid only when its NUL terminator sits exactly at
+ * offset + len (so strdup() reads at most HNSW_MAX_DOC_LEN bytes). */
+static bool
+hnsw_doc_id_valid(const char* table, size_t table_size, uint32_t off, uint32_t len)
+{
+    if (len > HNSW_MAX_DOC_LEN || (uint64_t)off >= table_size ||
+        (uint64_t)len >= (uint64_t)table_size - off) {
+        return false;
+    }
+    /* off + len < table_size is guaranteed by the checks above. */
+    // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
+    return table[(size_t)off + len] == '\0' && memchr(table + off, '\0', len) == NULL;
+}
+
 int
 _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
 {
     if (!index || !filepath) {
         return -1;
     }
-    FILE* fp = fopen(filepath, "wb");
+
+    /* Hold the index lock for the whole serialization: a concurrent upsert
+     * may realloc() index->nodes or mutate neighbour lists between the offset
+     * computation pass and the write pass. */
+    csilk_mutex_t* mtx = (csilk_mutex_t*)&index->mutex;
+    csilk_mutex_lock(mtx);
+
+    int       rc = -1;
+    uint32_t* doc_offsets = NULL;
+    uint32_t* doc_lens = NULL;
+    uint64_t* neighbor_offsets = NULL;
+    FILE*     fp = fopen(filepath, "wb");
     if (!fp) {
-        return -1;
+        goto out;
     }
 
     uint32_t node_count = (uint32_t)index->node_count;
@@ -168,17 +241,13 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
     size_t   stride_bytes = ((raw_vec_bytes + 31) / 32) * 32;
 
     /* Build string table and compute offsets */
-    uint32_t* doc_offsets = NULL;
-    uint32_t* doc_lens = NULL;
-    size_t    total_string_bytes = 0;
+    size_t total_string_bytes = 0;
     if (node_count > 0) {
         doc_offsets = calloc(node_count, sizeof(uint32_t));
         doc_lens = calloc(node_count, sizeof(uint32_t));
-        if (!doc_offsets || !doc_lens) {
-            free(doc_offsets);
-            free(doc_lens);
-            fclose(fp);
-            return -1;
+        neighbor_offsets = calloc(node_count, sizeof(uint64_t));
+        if (!doc_offsets || !doc_lens || !neighbor_offsets) {
+            goto out;
         }
         for (uint32_t i = 0; i < node_count; i++) {
             const char* did = index->nodes[i]->doc_id;
@@ -190,23 +259,13 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
     }
 
     /* Compute graph offsets */
-    uint64_t* neighbor_offsets = NULL;
-    size_t    total_graph_bytes = 0;
-    if (node_count > 0) {
-        neighbor_offsets = calloc(node_count, sizeof(uint64_t));
-        if (!neighbor_offsets) {
-            free(doc_offsets);
-            free(doc_lens);
-            fclose(fp);
-            return -1;
-        }
-        for (uint32_t i = 0; i < node_count; i++) {
-            neighbor_offsets[i] = total_graph_bytes;
-            const csilk_hnsw_node_t* node = index->nodes[i];
-            for (int l = 0; l <= node->level; l++) {
-                total_graph_bytes += sizeof(uint16_t);
-                total_graph_bytes += (size_t)node->neighbor_count[l] * sizeof(uint32_t);
-            }
+    size_t total_graph_bytes = 0;
+    for (uint32_t i = 0; i < node_count; i++) {
+        neighbor_offsets[i] = total_graph_bytes;
+        const csilk_hnsw_node_t* node = index->nodes[i];
+        for (int l = 0; l <= node->level; l++) {
+            total_graph_bytes += sizeof(uint16_t);
+            total_graph_bytes += (size_t)node->neighbor_count[l] * sizeof(uint32_t);
         }
     }
 
@@ -240,11 +299,7 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
     };
 
     if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1) {
-        free(doc_offsets);
-        free(doc_lens);
-        free(neighbor_offsets);
-        fclose(fp);
-        return -1;
+        goto out;
     }
 
     /* Write vectors (32-byte stride zero-padded) */
@@ -252,20 +307,10 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
     size_t  pad_len = stride_bytes - raw_vec_bytes;
     for (uint32_t i = 0; i < node_count; i++) {
         if (fwrite(index->nodes[i]->vector, sizeof(float), dim, fp) != dim) {
-            free(doc_offsets);
-            free(doc_lens);
-            free(neighbor_offsets);
-            fclose(fp);
-            return -1;
+            goto out;
         }
-        if (pad_len > 0) {
-            if (fwrite(zero_pad, 1, pad_len, fp) != pad_len) {
-                free(doc_offsets);
-                free(doc_lens);
-                free(neighbor_offsets);
-                fclose(fp);
-                return -1;
-            }
+        if (pad_len > 0 && fwrite(zero_pad, 1, pad_len, fp) != pad_len) {
+            goto out;
         }
     }
 
@@ -279,11 +324,7 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
             .neighbor_offset = neighbor_offsets[i],
         };
         if (fwrite(&meta, sizeof(meta), 1, fp) != 1) {
-            free(doc_offsets);
-            free(doc_lens);
-            free(neighbor_offsets);
-            fclose(fp);
-            return -1;
+            goto out;
         }
     }
 
@@ -291,16 +332,12 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
     for (uint32_t i = 0; i < node_count; i++) {
         const char* did = index->nodes[i]->doc_id;
         size_t      slen = doc_lens[i];
-        if (slen > 0) {
-            if (fwrite(did, 1, slen, fp) != slen) {
-                free(doc_offsets);
-                free(doc_lens);
-                free(neighbor_offsets);
-                fclose(fp);
-                return -1;
-            }
+        if (slen > 0 && fwrite(did, 1, slen, fp) != slen) {
+            goto out;
         }
-        fputc('\0', fp);
+        if (fputc('\0', fp) == EOF) {
+            goto out;
+        }
     }
 
     /* Write graph neighbor lists */
@@ -309,29 +346,26 @@ _csilk_hnsw_save(const csilk_hnsw_index_t* index, const char* filepath)
         for (int l = 0; l <= node->level; l++) {
             uint16_t deg = node->neighbor_count[l];
             if (fwrite(&deg, sizeof(deg), 1, fp) != 1) {
-                free(doc_offsets);
-                free(doc_lens);
-                free(neighbor_offsets);
-                fclose(fp);
-                return -1;
+                goto out;
             }
-            if (deg > 0) {
-                if (fwrite(node->neighbors[l], sizeof(uint32_t), deg, fp) != deg) {
-                    free(doc_offsets);
-                    free(doc_lens);
-                    free(neighbor_offsets);
-                    fclose(fp);
-                    return -1;
-                }
+            if (deg > 0 && fwrite(node->neighbors[l], sizeof(uint32_t), deg, fp) != deg) {
+                goto out;
             }
         }
     }
 
+    rc = 0;
+
+out:
     free(doc_offsets);
     free(doc_lens);
     free(neighbor_offsets);
-    fclose(fp);
-    return 0;
+    /* fclose() flushes buffered data: a late ENOSPC/EIO only surfaces here. */
+    if (fp && fclose(fp) != 0) {
+        rc = -1;
+    }
+    csilk_mutex_unlock(mtx);
+    return rc;
 }
 
 csilk_hnsw_index_t*
@@ -354,13 +388,12 @@ _csilk_hnsw_load(const char* filepath)
 
     /* Version 2: Load into mutable heap index */
     if (version == CSILK_HNSW_VERSION_2) {
-        struct stat st;
-        if (fstat(fileno(fp), &st) != 0 || st.st_size < (off_t)sizeof(csilk_hnsw_header_v2_t) ||
-            fseek(fp, 0, SEEK_SET) != 0) {
+        uint64_t file_len = 0;
+        if (hnsw_file_len(fp, &file_len) != 0 || file_len < sizeof(csilk_hnsw_header_v2_t) ||
+            hnsw_fseek64(fp, 0) != 0) {
             fclose(fp);
             return NULL;
         }
-        uint64_t file_len = (uint64_t)st.st_size;
 
         csilk_hnsw_header_v2_t hdr;
         if (fread(&hdr, sizeof(hdr), 1, fp) != 1) {
@@ -374,7 +407,7 @@ _csilk_hnsw_load(const char* filepath)
         int32_t  max_level = hdr.max_level;
         uint32_t enter_id = hdr.enter_id;
 
-        if (dim == 0 || dim > HNSW_MAX_DIM || m == 0 || m > HNSW_MAX_M ||
+        if (dim == 0 || dim > HNSW_MAX_DIM || !hnsw_params_valid(m, hdr.ef_construction, hdr.ef_search) ||
             node_count > HNSW_MAX_NODES || max_level < 0 || (uint32_t)max_level > HNSW_MAX_LEVEL ||
             (node_count > 0 && enter_id >= node_count)) {
             fclose(fp);
@@ -393,11 +426,14 @@ _csilk_hnsw_load(const char* filepath)
             return NULL;
         }
 
-        size_t str_table_size = (size_t)(hdr.graph_offset - hdr.string_offset);
-        if (str_table_size > (size_t)HNSW_MAX_NODES * (HNSW_MAX_DOC_LEN + 1)) {
+        /* Bound computed in 64 bits: the product overflows a 32-bit size_t. */
+        uint64_t str_table_bytes = hdr.graph_offset - hdr.string_offset;
+        if (str_table_bytes > (uint64_t)HNSW_MAX_NODES * (HNSW_MAX_DOC_LEN + 1) ||
+            str_table_bytes > (uint64_t)SIZE_MAX) {
             fclose(fp);
             return NULL;
         }
+        size_t str_table_size = (size_t)str_table_bytes;
 
         csilk_hnsw_index_t* index = _csilk_hnsw_index_new((size_t)dim, (int)hdr.metric);
         if (!index) {
@@ -426,7 +462,7 @@ _csilk_hnsw_load(const char* filepath)
             fclose(fp);
             return NULL;
         }
-        if (fseek(fp, (long)hdr.node_meta_offset, SEEK_SET) != 0 ||
+        if (hnsw_fseek64(fp, hdr.node_meta_offset) != 0 ||
             fread(meta, sizeof(csilk_hnsw_node_meta_v2_t), n_count, fp) != n_count) {
             free(meta);
             _csilk_hnsw_index_free(index);
@@ -453,7 +489,7 @@ _csilk_hnsw_load(const char* filepath)
         // NOLINTNEXTLINE(clang-analyzer-optin.taint.TaintedAlloc)
         char* str_table = malloc(str_table_size > 0 ? str_table_size : 1);
         if (!str_table ||
-            (str_table_size > 0 && (fseek(fp, (long)hdr.string_offset, SEEK_SET) != 0 ||
+            (str_table_size > 0 && (hnsw_fseek64(fp, hdr.string_offset) != 0 ||
                                     fread(str_table, 1, str_table_size, fp) != str_table_size))) {
             free(str_table);
             free(meta);
@@ -463,13 +499,9 @@ _csilk_hnsw_load(const char* filepath)
         }
 
         for (uint32_t i = 0; i < node_count; i++) {
-            if (meta[i].level < 0 || (uint32_t)meta[i].level > HNSW_MAX_LEVEL ||
-                meta[i].doc_id_len > HNSW_MAX_DOC_LEN || meta[i].id != i ||
-                meta[i].doc_id_offset >= str_table_size ||
-                (uint64_t)meta[i].doc_id_len > str_table_size - meta[i].doc_id_offset ||
-                memchr(str_table + meta[i].doc_id_offset,
-                       '\0',
-                       str_table_size - (size_t)meta[i].doc_id_offset) == NULL ||
+            if (meta[i].level < 0 || (uint32_t)meta[i].level > HNSW_MAX_LEVEL || meta[i].id != i ||
+                !hnsw_doc_id_valid(
+                    str_table, str_table_size, meta[i].doc_id_offset, meta[i].doc_id_len) ||
                 meta[i].neighbor_offset > file_len - hdr.graph_offset) {
                 free(str_table);
                 free(meta);
@@ -491,8 +523,8 @@ _csilk_hnsw_load(const char* filepath)
             node->doc_id = strdup(str_table + meta[i].doc_id_offset);
             node->vector = (float*)_csilk_aligned_alloc(32, (size_t)dim * sizeof(float));
 
-            long vec_pos = (long)(hdr.vector_offset + (uint64_t)i * hdr.stride_bytes);
-            if (!node->doc_id || !node->vector || fseek(fp, vec_pos, SEEK_SET) != 0 ||
+            uint64_t vec_pos = hdr.vector_offset + (uint64_t)i * hdr.stride_bytes;
+            if (!node->doc_id || !node->vector || hnsw_fseek64(fp, vec_pos) != 0 ||
                 fread(node->vector, sizeof(float), dim, fp) != dim) {
                 _csilk_hnsw_free_node(node);
                 free(str_table);
@@ -517,8 +549,7 @@ _csilk_hnsw_load(const char* filepath)
                 return NULL;
             }
 
-            long g_pos = (long)(hdr.graph_offset + meta[i].neighbor_offset);
-            if (fseek(fp, g_pos, SEEK_SET) != 0) {
+            if (hnsw_fseek64(fp, hdr.graph_offset + meta[i].neighbor_offset) != 0) {
                 _csilk_hnsw_free_node(node);
                 free(str_table);
                 free(meta);
@@ -597,8 +628,9 @@ _csilk_hnsw_load(const char* filepath)
         return NULL;
     }
 
-    if (dim == 0 || dim > HNSW_MAX_DIM || m == 0 || m > HNSW_MAX_M || node_count > HNSW_MAX_NODES ||
-        (uint32_t)max_level > HNSW_MAX_LEVEL || (node_count > 0 && enter_id >= node_count)) {
+    if (dim == 0 || dim > HNSW_MAX_DIM || !hnsw_params_valid(m, ef_c, ef_s) ||
+        node_count > HNSW_MAX_NODES || max_level < 0 || (uint32_t)max_level > HNSW_MAX_LEVEL ||
+        (node_count > 0 && enter_id >= node_count)) {
         fclose(fp);
         return NULL;
     }
@@ -723,6 +755,16 @@ _csilk_hnsw_load(const char* filepath)
                     return NULL;
                 }
             }
+            /* Same invariant as the v2 loader: a dangling neighbour id would
+             * later be dereferenced by insert-time neighbour pruning. */
+            for (uint16_t k = 0; k < deg; k++) {
+                if (node->neighbors[l][k] >= node_count) {
+                    _csilk_hnsw_free_node(node);
+                    _csilk_hnsw_index_free(index);
+                    fclose(fp);
+                    return NULL;
+                }
+            }
         }
 
         index->nodes[index->node_count++] = node;
@@ -746,31 +788,31 @@ _csilk_hnsw_mmap_open(const char* filepath)
         return NULL;
     }
 
-    const csilk_hnsw_header_v2_t* hdr = (const csilk_hnsw_header_v2_t*)base;
-    if (hdr->magic != CSILK_HNSW_MAGIC || hdr->version != CSILK_HNSW_VERSION_2) {
+    /* Copy the header out of the mapping instead of dereferencing it in place. */
+    csilk_hnsw_header_v2_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.magic != CSILK_HNSW_MAGIC || hdr.version != CSILK_HNSW_VERSION_2) {
         _csilk_hnsw_unmap_readonly(base, file_size, map_handle);
         return NULL;
     }
 
-    uint32_t dim = hdr->dim;
-    uint32_t node_count = hdr->node_count;
-    uint32_t m = hdr->M;
-    int32_t  max_level = hdr->max_level;
-    uint32_t enter_id = hdr->enter_id;
+    uint32_t dim = hdr.dim;
+    uint32_t node_count = hdr.node_count;
+    uint32_t m = hdr.M;
+    int32_t  max_level = hdr.max_level;
+    uint32_t enter_id = hdr.enter_id;
     uint64_t file_len = (uint64_t)file_size;
     uint64_t min_stride = (uint64_t)dim * sizeof(float);
 
-    if (dim == 0 || dim > HNSW_MAX_DIM || m == 0 || m > HNSW_MAX_M || node_count > HNSW_MAX_NODES ||
-        max_level < 0 || (uint32_t)max_level > HNSW_MAX_LEVEL ||
-        (node_count > 0 && enter_id >= node_count) || hdr->node_meta_offset > file_len ||
-        (hdr->node_meta_offset & 3u) != 0 ||
-        (uint64_t)node_count * sizeof(csilk_hnsw_node_meta_v2_t) >
-            file_len - hdr->node_meta_offset ||
-        hdr->vector_offset > file_len || (hdr->vector_offset & 3u) != 0 ||
-        hdr->stride_bytes < min_stride || hdr->stride_bytes > min_stride + 64 ||
-        (hdr->stride_bytes & 3u) != 0 ||
-        (uint64_t)node_count * (uint64_t)hdr->stride_bytes > file_len - hdr->vector_offset ||
-        hdr->string_offset > hdr->graph_offset || hdr->graph_offset > file_len) {
+    if (dim == 0 || dim > HNSW_MAX_DIM || !hnsw_params_valid(m, hdr.ef_construction, hdr.ef_search) ||
+        node_count > HNSW_MAX_NODES || max_level < 0 || (uint32_t)max_level > HNSW_MAX_LEVEL ||
+        (node_count > 0 && enter_id >= node_count) || hdr.node_meta_offset > file_len ||
+        (uint64_t)node_count * sizeof(csilk_hnsw_node_meta_v2_t) > file_len - hdr.node_meta_offset ||
+        hdr.vector_offset > file_len || (hdr.vector_offset & 3u) != 0 ||
+        hdr.stride_bytes < min_stride || hdr.stride_bytes > min_stride + 64 ||
+        (hdr.stride_bytes & 3u) != 0 ||
+        (uint64_t)node_count * (uint64_t)hdr.stride_bytes > file_len - hdr.vector_offset ||
+        hdr.string_offset > hdr.graph_offset || hdr.graph_offset > file_len) {
         _csilk_hnsw_unmap_readonly(base, file_size, map_handle);
         return NULL;
     }
@@ -782,14 +824,16 @@ _csilk_hnsw_mmap_open(const char* filepath)
     }
 
     index->dim = dim;
-    index->metric = hdr->metric;
+    index->metric = hdr.metric;
     index->M = m;
-    index->ef_construction = hdr->ef_construction;
-    index->ef_search = hdr->ef_search;
+    index->ef_construction = hdr.ef_construction;
+    index->ef_search = hdr.ef_search;
     index->enter_node_id = enter_id;
     index->max_level = max_level;
-    index->node_count = node_count;
-    index->node_capacity = node_count;
+    /* node_count stays 0 until index->nodes exists, so an OOM teardown via
+     * _csilk_hnsw_index_free() never walks a NULL node array. */
+    index->node_count = 0;
+    index->node_capacity = 0;
     index->mmap_base = base;
     index->mmap_size = file_size;
     index->is_mmap = 1;
@@ -797,9 +841,9 @@ _csilk_hnsw_mmap_open(const char* filepath)
     index->mmap_map = map_handle; /* so _csilk_hnsw_index_free() can release it */
 #endif
 
-    if (hdr->metric == 1) {
+    if (hdr.metric == 1) {
         index->dist_fn = _csilk_simd_l2_distance;
-    } else if (hdr->metric == 2) {
+    } else if (hdr.metric == 2) {
         index->dist_fn = _csilk_simd_dot_product;
     } else {
         index->dist_fn = _csilk_simd_cosine_distance;
@@ -815,24 +859,26 @@ _csilk_hnsw_mmap_open(const char* filepath)
         _csilk_hnsw_index_free(index);
         return NULL;
     }
+    /* Unfilled slots are NULL (calloc), which the free path skips. */
+    index->node_count = node_count;
+    index->node_capacity = node_count;
 
-    const uint8_t*                   bptr = (const uint8_t*)base;
-    const uint8_t*                   end_ptr = bptr + file_size;
-    const char*                      str_ptr = (const char*)(bptr + hdr->string_offset);
-    size_t                           str_bytes = (size_t)(hdr->graph_offset - hdr->string_offset);
-    size_t                           graph_bytes = (size_t)(file_len - hdr->graph_offset);
-    const csilk_hnsw_node_meta_v2_t* meta =
-        (const csilk_hnsw_node_meta_v2_t*)(bptr + hdr->node_meta_offset);
-    uint32_t stride = hdr->stride_bytes;
+    const uint8_t* bptr = (const uint8_t*)base;
+    const uint8_t* end_ptr = bptr + file_size;
+    const char*    str_ptr = (const char*)(bptr + hdr.string_offset);
+    size_t         str_bytes = (size_t)(hdr.graph_offset - hdr.string_offset);
+    size_t         graph_bytes = (size_t)(file_len - hdr.graph_offset);
+    const uint8_t* meta_base = bptr + hdr.node_meta_offset;
+    uint32_t       stride = hdr.stride_bytes;
 
     for (uint32_t i = 0; i < node_count; i++) {
-        if (meta[i].level < 0 || (uint32_t)meta[i].level > HNSW_MAX_LEVEL ||
-            meta[i].doc_id_len > HNSW_MAX_DOC_LEN || meta[i].id != i ||
-            meta[i].doc_id_offset >= str_bytes ||
-            (uint64_t)meta[i].doc_id_len > str_bytes - meta[i].doc_id_offset ||
-            memchr(str_ptr + meta[i].doc_id_offset, '\0', str_bytes - meta[i].doc_id_offset) ==
-                NULL ||
-            meta[i].neighbor_offset > graph_bytes) {
+        /* The meta table is only guaranteed 4-byte aligned on disk while the
+         * struct needs 8 (uint64_t member): read it via memcpy. */
+        csilk_hnsw_node_meta_v2_t meta;
+        memcpy(&meta, meta_base + (size_t)i * sizeof(meta), sizeof(meta));
+        if (meta.level < 0 || (uint32_t)meta.level > HNSW_MAX_LEVEL || meta.id != i ||
+            !hnsw_doc_id_valid(str_ptr, str_bytes, meta.doc_id_offset, meta.doc_id_len) ||
+            meta.neighbor_offset > graph_bytes) {
             _csilk_hnsw_index_free(index);
             return NULL;
         }
@@ -843,30 +889,26 @@ _csilk_hnsw_mmap_open(const char* filepath)
             return NULL;
         }
 
-        node->id = meta[i].id;
-        node->level = meta[i].level;
-        /* Zero-copy pointers to mmapped memory */
-        node->doc_id = (char*)(str_ptr + meta[i].doc_id_offset);
-        node->vector = (float*)(bptr + hdr->vector_offset + (uint64_t)i * stride);
+        node->id = meta.id;
+        node->level = meta.level;
+        /* Zero-copy pointers to mmapped memory (string table bytes, and
+         * vectors that are 4-byte aligned per the header checks above). */
+        node->doc_id = (char*)(str_ptr + meta.doc_id_offset);
+        node->vector = (float*)(bptr + hdr.vector_offset + (uint64_t)i * stride);
 
         int lvl = node->level;
         node->neighbor_count = calloc((size_t)lvl + 1, sizeof(uint16_t));
         node->neighbors = calloc((size_t)lvl + 1, sizeof(uint32_t*));
         if (!node->neighbor_count || !node->neighbors) {
-            free(node->neighbor_count);
-            free(node->neighbors);
-            free(node);
+            _csilk_hnsw_mmap_free_node(index, node);
             _csilk_hnsw_index_free(index);
             return NULL;
         }
 
-        const uint8_t* gptr = bptr + hdr->graph_offset + meta[i].neighbor_offset;
+        const uint8_t* gptr = bptr + hdr.graph_offset + meta.neighbor_offset;
         for (int l = 0; l <= lvl; l++) {
             if ((size_t)(end_ptr - gptr) < sizeof(uint16_t)) {
-                index->node_count = i;
-                free(node->neighbor_count);
-                free(node->neighbors);
-                free(node);
+                _csilk_hnsw_mmap_free_node(index, node);
                 _csilk_hnsw_index_free(index);
                 return NULL;
             }
@@ -876,10 +918,7 @@ _csilk_hnsw_mmap_open(const char* filepath)
             size_t cap = _csilk_hnsw_layer_cap(index, l);
             size_t list_bytes = (size_t)deg * sizeof(uint32_t);
             if (deg > cap || (size_t)(end_ptr - gptr) < list_bytes) {
-                index->node_count = i;
-                free(node->neighbor_count);
-                free(node->neighbors);
-                free(node);
+                _csilk_hnsw_mmap_free_node(index, node);
                 _csilk_hnsw_index_free(index);
                 return NULL;
             }
@@ -887,16 +926,31 @@ _csilk_hnsw_mmap_open(const char* filepath)
                 uint32_t nb_id = 0;
                 memcpy(&nb_id, gptr + (size_t)k * sizeof(uint32_t), sizeof(uint32_t));
                 if (nb_id >= node_count) {
-                    index->node_count = i;
-                    free(node->neighbor_count);
-                    free(node->neighbors);
-                    free(node);
+                    _csilk_hnsw_mmap_free_node(index, node);
                     _csilk_hnsw_index_free(index);
                     return NULL;
                 }
             }
             node->neighbor_count[l] = deg;
-            node->neighbors[l] = (uint32_t*)gptr; /* Zero-copy pointer directly into mmap! */
+            if (deg == 0) {
+                node->neighbors[l] = NULL;
+            } else if (((uintptr_t)gptr & (sizeof(uint32_t) - 1u)) == 0) {
+                /* Aligned on disk: zero-copy pointer directly into the mapping. */
+                node->neighbors[l] = (uint32_t*)(uintptr_t)gptr;
+            } else {
+                /* The on-disk layout puts a 2-byte degree before each list, so
+                 * lists are frequently misaligned. Forming/dereferencing a
+                 * misaligned uint32_t* is UB (SIGBUS on strict-alignment
+                 * targets): keep a small aligned private copy instead. */
+                uint32_t* copy = malloc(list_bytes);
+                if (!copy) {
+                    _csilk_hnsw_mmap_free_node(index, node);
+                    _csilk_hnsw_index_free(index);
+                    return NULL;
+                }
+                memcpy(copy, gptr, list_bytes);
+                node->neighbors[l] = copy;
+            }
             gptr += list_bytes;
         }
 

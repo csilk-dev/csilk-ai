@@ -122,11 +122,67 @@ test_vector_db_embedded_cfg(void)
     printf("test_vector_db_embedded_cfg passed\n");
 }
 
+static void
+test_vector_db_embedded_upsert_validation(void)
+{
+    /* Regression: upsert used to memcpy index->dim floats from every point
+     * regardless of points[i].dimension (heap/stack OOB read). A batch with a
+     * mismatched or NULL point must be rejected as a whole, without
+     * inserting the valid points that precede it. */
+    size_t             dim = 16;
+    csilk_vector_db_t* db = csilk_vector_db_new_embedded(dim, 0);
+    assert(db != nullptr);
+
+    float good[16];
+    float small[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    for (size_t i = 0; i < dim; i++) {
+        good[i] = (float)(i + 1);
+    }
+
+    csilk_vector_point_t pts[2];
+    memset(pts, 0, sizeof(pts));
+    pts[0].id = "ok";
+    pts[0].vector = good;
+    pts[0].dimension = dim;
+    pts[1].id = "short";
+    pts[1].vector = small;
+    pts[1].dimension = 4;
+    assert(csilk_vector_db_upsert(db, "default", pts, 2) == -1);
+
+    pts[1].vector = nullptr;
+    pts[1].dimension = dim;
+    assert(csilk_vector_db_upsert(db, "default", pts, 2) == -1);
+
+    pts[1].vector = good;
+    pts[1].id = nullptr;
+    assert(csilk_vector_db_upsert(db, "default", pts, 2) == -1);
+
+    /* Nothing from the rejected batches may have been inserted. */
+    csilk_vector_search_response_t res;
+    memset(&res, 0, sizeof(res));
+    assert(csilk_vector_db_search(db, "default", good, dim, 5, &res) == 0);
+    assert(res.count == 0);
+    csilk_vector_search_response_free(&res);
+
+    assert(csilk_vector_db_upsert(db, "default", pts, 1) == 0);
+    memset(&res, 0, sizeof(res));
+    assert(csilk_vector_db_search(db, "default", good, dim, 5, &res) == 0);
+    assert(res.count == 1);
+    csilk_vector_search_response_free(&res);
+
+    csilk_vector_db_free(db);
+
+    /* Dimensions beyond the persistable maximum are refused at creation. */
+    assert(csilk_vector_db_new_embedded((size_t)65536 + 1, 0) == nullptr);
+    printf("test_vector_db_embedded_upsert_validation passed\n");
+}
+
 int
 main(void)
 {
     test_vector_db_embedded_factory();
     test_vector_db_embedded_cfg();
+    test_vector_db_embedded_upsert_validation();
     printf("All test_vector_db_embedded tests passed successfully!\n");
     return 0;
 }

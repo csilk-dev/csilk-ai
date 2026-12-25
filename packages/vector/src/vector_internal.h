@@ -7,6 +7,7 @@
 #ifndef CSILK_VECTOR_INTERNAL_H
 #define CSILK_VECTOR_INTERNAL_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -123,6 +124,7 @@ enum { HNSW_MAX_LEVEL = 16 };
 #define HNSW_MAX_NODES 1048576u
 #define HNSW_MAX_M 512u
 #define HNSW_MAX_DOC_LEN 4096u
+#define HNSW_MAX_EF 4096u
 
 static inline size_t
 _csilk_hnsw_layer_cap(const csilk_hnsw_index_t* index, int level)
@@ -130,6 +132,31 @@ _csilk_hnsw_layer_cap(const csilk_hnsw_index_t* index, int level)
     return level == 0 ? (index->M * 2) : index->M;
 }
 
+/** @brief Validate an upsert batch against a fixed-dimension HNSW index.
+ *
+ * _csilk_hnsw_insert() always copies index->dim floats, so a point whose
+ * dimension differs would be read out of bounds. The whole batch is checked
+ * up front so a bad point never leaves a partially-applied batch behind.
+ * @return true when every point has an id, a vector and dimension == dim. */
+static inline bool
+_csilk_hnsw_points_valid(const csilk_hnsw_index_t*   index,
+                         const csilk_vector_point_t* points,
+                         size_t                      count)
+{
+    if (!index || !points) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!points[i].id || !points[i].vector || points[i].dimension != index->dim) {
+            return false;
+        }
+    }
+    return true;
+}
+
 CSILK_INTERNAL void _csilk_hnsw_free_node(csilk_hnsw_node_t* n);
+/** @brief Free a node belonging to an mmap-opened index (see vector_hnsw.c). */
+CSILK_INTERNAL void
+_csilk_hnsw_mmap_free_node(const csilk_hnsw_index_t* index, csilk_hnsw_node_t* n);
 
 #endif /* CSILK_VECTOR_INTERNAL_H */

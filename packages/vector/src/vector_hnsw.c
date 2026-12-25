@@ -66,6 +66,10 @@ hnsw_heap_init(hnsw_heap_t* h, size_t initial_cap, bool is_max)
     h->cap = initial_cap > 0 ? initial_cap : 16;
     h->size = 0;
     h->is_max = is_max;
+    h->data = NULL;
+    if (h->cap > SIZE_MAX / sizeof(hnsw_cand_t)) {
+        return -1;
+    }
     h->data = malloc(h->cap * sizeof(hnsw_cand_t));
     return h->data ? 0 : -1;
 }
@@ -92,6 +96,9 @@ static int
 hnsw_heap_push(hnsw_heap_t* h, hnsw_cand_t val)
 {
     if (h->size == h->cap) {
+        if (h->cap > SIZE_MAX / 2 / sizeof(hnsw_cand_t)) {
+            return -1;
+        }
         size_t       new_cap = h->cap * 2;
         hnsw_cand_t* next = realloc(h->data, new_cap * sizeof(hnsw_cand_t));
         if (!next) {
@@ -148,6 +155,16 @@ hnsw_cand_cmp_asc(const void* pa, const void* pb)
 {
     const hnsw_cand_t* a = (const hnsw_cand_t*)pa;
     const hnsw_cand_t* b = (const hnsw_cand_t*)pb;
+    /* NaN distances (from NaN inputs or overflowing norms) are ordered after
+     * every finite value so qsort() always sees a strict weak ordering. */
+    bool a_nan = isnan(a->dist);
+    bool b_nan = isnan(b->dist);
+    if (a_nan != b_nan) {
+        return a_nan ? 1 : -1;
+    }
+    if (a_nan) {
+        return (a->id > b->id) - (a->id < b->id);
+    }
     if (a->dist < b->dist) {
         return -1;
     }
@@ -389,13 +406,24 @@ hnsw_add_bidirectional_link(const csilk_hnsw_index_t* index,
     if (!cands) {
         return;
     }
+    size_t valid = 0;
     for (uint16_t i = 0; i < nb->neighbor_count[layer]; i++) {
         uint32_t existing_id = nb->neighbors[layer][i];
-        cands[i].id = existing_id;
-        cands[i].dist = index->dist_fn(nb->vector, index->nodes[existing_id]->vector, index->dim);
+        /* Defensive: never trust a stored neighbour id blindly (snapshots
+         * may have been crafted); drop dangling links instead of reading
+         * outside index->nodes. */
+        if (existing_id >= index->node_count || !index->nodes[existing_id] ||
+            !index->nodes[existing_id]->vector) {
+            continue;
+        }
+        cands[valid].id = existing_id;
+        cands[valid].dist =
+            index->dist_fn(nb->vector, index->nodes[existing_id]->vector, index->dim);
+        valid++;
     }
-    cands[total - 1].id = node->id;
-    cands[total - 1].dist = index->dist_fn(nb->vector, node->vector, index->dim);
+    cands[valid].id = node->id;
+    cands[valid].dist = index->dist_fn(nb->vector, node->vector, index->dim);
+    total = valid + 1;
 
     qsort(cands, total, sizeof(hnsw_cand_t), hnsw_cand_cmp_asc);
     size_t kept = hnsw_select_neighbors_heuristic(index, cands, total, cap, nb->neighbors[layer]);
@@ -429,6 +457,33 @@ hnsw_unlink_node(const csilk_hnsw_index_t* index,
             }
         }
     }
+}
+
+/**
+ * @brief Free a node of an mmap-opened index.
+ *
+ * doc_id/vector always point into the mapping. Neighbour lists point into
+ * the mapping when they were 4-byte aligned on disk, otherwise they are
+ * private heap copies (see _csilk_hnsw_mmap_open()) that must be freed. */
+CSILK_INTERNAL void
+_csilk_hnsw_mmap_free_node(const csilk_hnsw_index_t* index, csilk_hnsw_node_t* n)
+{
+    if (!n) {
+        return;
+    }
+    if (n->neighbors) {
+        const uint8_t* lo = (const uint8_t*)index->mmap_base;
+        const uint8_t* hi = lo ? lo + index->mmap_size : NULL;
+        for (int l = 0; l <= n->level; l++) {
+            const uint8_t* p = (const uint8_t*)n->neighbors[l];
+            if (p && !(lo && p >= lo && p < hi)) {
+                free(n->neighbors[l]);
+            }
+        }
+        free(n->neighbors);
+    }
+    free(n->neighbor_count);
+    free(n);
 }
 
 CSILK_INTERNAL void
@@ -487,7 +542,9 @@ _csilk_hnsw_index_new(size_t dim, int metric)
 csilk_hnsw_index_t*
 _csilk_hnsw_index_new_cfg(size_t dim, int metric, int M, int ef_construction, int ef_search)
 {
-    if (dim == 0) {
+    /* Upper bound keeps dim * sizeof(float) far from SIZE_MAX and keeps every
+     * index that can be created loadable from its own snapshot. */
+    if (dim == 0 || dim > HNSW_MAX_DIM) {
         return NULL;
     }
 
@@ -580,12 +637,8 @@ _csilk_hnsw_index_free(csilk_hnsw_index_t* index)
 
     csilk_mutex_lock(&index->mutex);
     if (index->is_mmap) {
-        for (size_t i = 0; i < index->node_count; i++) {
-            if (index->nodes[i]) {
-                free(index->nodes[i]->neighbor_count);
-                free(index->nodes[i]->neighbors);
-                free(index->nodes[i]);
-            }
+        for (size_t i = 0; index->nodes && i < index->node_count; i++) {
+            _csilk_hnsw_mmap_free_node(index, index->nodes[i]);
         }
         free(index->nodes);
         if (index->mmap_base && index->mmap_size > 0) {
@@ -600,7 +653,7 @@ _csilk_hnsw_index_free(csilk_hnsw_index_t* index)
             index->mmap_size = 0;
         }
     } else {
-        for (size_t i = 0; i < index->node_count; i++) {
+        for (size_t i = 0; index->nodes && i < index->node_count; i++) {
             _csilk_hnsw_free_node(index->nodes[i]);
         }
         free(index->nodes);

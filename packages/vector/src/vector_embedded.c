@@ -135,6 +135,9 @@ csilk_vector_db_upsert(csilk_vector_db_t*          db,
         return db->driver->upsert(db->state, collection, points, count);
     } else if (db->state) {
         csilk_hnsw_index_t* idx = (csilk_hnsw_index_t*)db->state;
+        if (!_csilk_hnsw_points_valid(idx, points, count)) {
+            return -1;
+        }
         for (size_t i = 0; i < count; i++) {
             if (_csilk_hnsw_insert(idx, points[i].id, points[i].vector) != 0) {
                 return -1;

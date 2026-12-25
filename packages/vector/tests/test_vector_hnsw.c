@@ -631,6 +631,126 @@ test_hnsw_load_v1_legacy_and_error_paths(void)
     printf("test_hnsw_load_v1_legacy_and_error_paths passed\n");
 }
 
+/* Write a 2-node v1 snapshot whose node 0 links to @p nb0. */
+static void
+write_v1_snapshot(const char* path, uint32_t m, uint32_t ef_s, uint32_t nb0)
+{
+    FILE* fp = fopen(path, "wb");
+    assert(fp != nullptr);
+    uint32_t hdr[10] = {0x57534E48U, 1U, 4U, 1U, m, 16U, ef_s, 0U, 0U, 2U};
+    fwrite(hdr, sizeof(hdr), 1, fp);
+    const char* names[2] = {"a", "b"};
+    float       vecs[2][4] = {
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f}
+    };
+    uint32_t nbs[2] = {nb0, 0U};
+    for (uint32_t i = 0; i < 2; i++) {
+        int32_t  lvl = 0;
+        uint32_t doc_len = 1U;
+        uint16_t deg = 1U;
+        fwrite(&i, sizeof(i), 1, fp);
+        fwrite(&lvl, sizeof(lvl), 1, fp);
+        fwrite(&doc_len, sizeof(doc_len), 1, fp);
+        fwrite(names[i], 1, doc_len, fp);
+        fwrite(vecs[i], sizeof(float), 4, fp);
+        fwrite(&deg, sizeof(deg), 1, fp);
+        fwrite(&nbs[i], sizeof(uint32_t), 1, fp);
+    }
+    fclose(fp);
+}
+
+static void
+test_hnsw_snapshot_hardening(void)
+{
+    const char* path = "test_hnsw_harden.bin";
+
+    /* Baseline: the helper produces a loadable snapshot. */
+    write_v1_snapshot(path, 4U, 16U, 1U);
+    csilk_hnsw_index_t* ok = _csilk_hnsw_load(path);
+    assert(ok != nullptr);
+    _csilk_hnsw_index_free(ok);
+
+    /* v1 neighbour id out of range: previously accepted, then dereferenced as
+     * index->nodes[0xDEADBEEF] during insert-time neighbour pruning. */
+    write_v1_snapshot(path, 4U, 16U, 0xDEADBEEFU);
+    assert(_csilk_hnsw_load(path) == nullptr);
+
+    /* M == 1 makes 1/ln(M) infinite; huge ef_search is a multi-GiB alloc. */
+    write_v1_snapshot(path, 1U, 16U, 1U);
+    assert(_csilk_hnsw_load(path) == nullptr);
+    write_v1_snapshot(path, 4U, 0xFFFFFFFFU, 1U);
+    assert(_csilk_hnsw_load(path) == nullptr);
+    write_v1_snapshot(path, 4U, 0U, 1U);
+    assert(_csilk_hnsw_load(path) == nullptr);
+
+    /* v2: forge doc_id_len = 0 for a non-empty string so the terminator is not
+     * at offset + len (string-table amplification). Both loaders must refuse. */
+    csilk_hnsw_index_t* idx = _csilk_hnsw_index_new(4, 0);
+    assert(idx != nullptr);
+    float va[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float vb[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    assert(_csilk_hnsw_insert(idx, "alpha", va) == 0);
+    assert(_csilk_hnsw_insert(idx, "beta", vb) == 0);
+    assert(_csilk_hnsw_save(idx, path) == 0);
+    _csilk_hnsw_index_free(idx);
+
+    csilk_hnsw_index_t* good = _csilk_hnsw_load(path);
+    assert(good != nullptr);
+    _csilk_hnsw_index_free(good);
+    good = _csilk_hnsw_mmap_open(path);
+    assert(good != nullptr);
+    _csilk_hnsw_index_free(good);
+
+    FILE* fp = fopen(path, "r+b");
+    assert(fp != nullptr);
+    uint8_t hdr[128];
+    assert(fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+    uint64_t meta_off = 0;
+    memcpy(&meta_off, hdr + 48, sizeof(meta_off));
+    uint32_t zero = 0;
+    assert(fseek(fp, (long)(meta_off + 12), SEEK_SET) == 0); /* meta[0].doc_id_len */
+    assert(fwrite(&zero, sizeof(zero), 1, fp) == 1);
+    fclose(fp);
+    assert(_csilk_hnsw_load(path) == nullptr);
+    assert(_csilk_hnsw_mmap_open(path) == nullptr);
+
+    /* Indexes larger than the persistable dimension cannot be created. */
+    assert(_csilk_hnsw_index_new((size_t)65536 + 1, 0) == nullptr);
+
+    remove(path);
+    printf("test_hnsw_snapshot_hardening passed\n");
+}
+
+static void
+test_hnsw_nan_distances(void)
+{
+    /* NaN distances must not break qsort()'s ordering contract or crash. */
+    csilk_hnsw_index_t* idx = _csilk_hnsw_index_new(4, 1);
+    assert(idx != nullptr);
+    char name[16];
+    for (int i = 0; i < 40; i++) {
+        float v[4] = {(float)i, (float)(i % 3), 1.0f, 0.5f};
+        if (i % 7 == 0) {
+            v[1] = NAN;
+        }
+        snprintf(name, sizeof(name), "n%d", i);
+        assert(_csilk_hnsw_insert(idx, name, v) == 0);
+    }
+    float  q[4] = {NAN, 1.0f, 1.0f, 1.0f};
+    char** ids = nullptr;
+    float* scores = nullptr;
+    size_t cnt = 0;
+    assert(_csilk_hnsw_search(idx, q, 5, &ids, &scores, &cnt) == 0);
+    for (size_t i = 0; i < cnt; i++) {
+        free(ids[i]);
+    }
+    free(ids);
+    free(scores);
+    _csilk_hnsw_index_free(idx);
+    printf("test_hnsw_nan_distances passed\n");
+}
+
 int
 main(void)
 {
@@ -641,6 +761,8 @@ main(void)
     test_hnsw_mmap_cold_start_and_db_api();
     test_hnsw_corrupt_snapshot_rejected();
     test_hnsw_load_v1_legacy_and_error_paths();
+    test_hnsw_snapshot_hardening();
+    test_hnsw_nan_distances();
     printf("All test_vector_hnsw tests passed successfully!\n");
     return 0;
 }
