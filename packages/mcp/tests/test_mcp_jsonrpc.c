@@ -97,6 +97,13 @@ test_jsonrpc_destroy_and_edge_cases(void)
     _csilk_mcp_msg_destroy(amsg, arena);
     csilk_arena_free(arena);
 
+    /* Non-object root JSON and wrong jsonrpc version must be rejected. */
+    assert(_csilk_mcp_msg_parse("[]", 2, nullptr) == nullptr);
+    assert(_csilk_mcp_msg_parse("123", 3, nullptr) == nullptr);
+    assert(_csilk_mcp_msg_parse("\"hi\"", 4, nullptr) == nullptr);
+    assert(_csilk_mcp_msg_parse("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", 41, nullptr) ==
+           nullptr);
+
     printf("test_jsonrpc_destroy_and_edge_cases passed\n");
 }
 

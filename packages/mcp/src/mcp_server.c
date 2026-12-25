@@ -57,20 +57,112 @@ _csilk_mcp_server_for_ctx(csilk_ctx_t* c)
     return (csilk_mcp_server_t*)csilk_get(c, "_mcp_server");
 }
 
-/** @brief Compare two tokens without an early byte-exit side channel. */
+static void
+mcp_secure_zero(void* ptr, size_t len)
+{
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+}
+
+/** @brief Compare two tokens without an early length/byte-exit side channel. */
 static int
 mcp_token_equal(const char* expected, const char* supplied)
 {
     size_t        elen = strlen(expected);
     size_t        slen = strlen(supplied);
-    unsigned char diff = 0;
-    if (elen == 0 || elen != slen) {
+    size_t        n = elen > slen ? elen : slen;
+    unsigned char diff = (elen == slen) ? 0U : 1U;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char a = (i < elen) ? (unsigned char)expected[i] : 0U;
+        unsigned char b = (i < slen) ? (unsigned char)supplied[i] : 0U;
+        diff |= (unsigned char)(a ^ b);
+    }
+    return elen > 0 && diff == 0;
+}
+
+static int
+mcp_origin_allowed(csilk_ctx_t* c)
+{
+    const char* origin = csilk_ctx_get_header(c, "Origin");
+    if (!origin || origin[0] == '\0') {
+        return 1; /* Non-browser CLI/C clients omit Origin. */
+    }
+    const char* host = NULL;
+    if (strncasecmp(origin, "http://", 7) == 0) {
+        host = origin + 7;
+    } else if (strncasecmp(origin, "https://", 8) == 0) {
+        host = origin + 8;
+    } else {
         return 0;
     }
-    for (size_t i = 0; i < elen; i++) {
-        diff |= (unsigned char)(expected[i] ^ supplied[i]);
+
+    const char* rest = NULL;
+    if (strncasecmp(host, "localhost", 9) == 0) {
+        rest = host + 9;
+    } else if (strncmp(host, "127.0.0.1", 9) == 0) {
+        rest = host + 9;
+    } else if (strncmp(host, "[::1]", 5) == 0) {
+        rest = host + 5;
+    } else {
+        return 0;
     }
-    return diff == 0;
+
+    if (*rest == '\0') {
+        return 1;
+    }
+    if (*rest != ':') {
+        return 0;
+    }
+    rest++;
+    if (*rest == '\0') {
+        return 0;
+    }
+    for (const char* p = rest; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void
+mcp_reject_forbidden(csilk_ctx_t* c, const char* msg)
+{
+    csilk_ctx_set_status(c, 403);
+    csilk_ctx_set_header(c, "Content-Type", "application/json");
+    csilk_ctx_set_response_body(c, msg, strlen(msg), 0);
+}
+
+static int
+mcp_content_type_is_json(const char* ct)
+{
+    if (!ct || ct[0] == '\0') {
+        return 1; /* Allow absent Content-Type for minimal/legacy clients. */
+    }
+    if (strncasecmp(ct, "application/json", 16) != 0) {
+        return 0;
+    }
+    char next = ct[16];
+    return next == '\0' || next == ';' || next == ' ' || next == '\t';
+}
+
+static void
+mcp_server_ext_detach_cb(csilk_server_t* srv)
+{
+    if (!srv) {
+        return;
+    }
+    csilk_mcp_server_t* server = (csilk_mcp_server_t*)csilk_server_get_ext(srv, "mcp");
+    if (!server) {
+        return;
+    }
+    csilk_mutex_lock(&server->mutex);
+    if (server->bound_http_server == srv) {
+        server->bound_http_server = NULL;
+    }
+    csilk_mutex_unlock(&server->mutex);
 }
 
 /**
@@ -88,25 +180,35 @@ mcp_authorize(csilk_ctx_t* c, csilk_mcp_server_t* server)
     if (!c || !server) {
         return -1;
     }
-    if (server->authorizer != NULL) {
-        return server->authorizer(c, server->authorizer_user_data) == 0 ? 0 : -1;
-    }
 
     char token[sizeof(server->auth_token)];
     int  allow_anonymous;
+    int (*authorizer)(csilk_ctx_t* c, void* user_data);
+    void* authorizer_ud;
+
     csilk_mutex_lock(&server->mutex);
     memcpy(token, server->auth_token, sizeof(token));
     allow_anonymous = server->allow_anonymous;
+    authorizer = server->authorizer;
+    authorizer_ud = server->authorizer_user_data;
     csilk_mutex_unlock(&server->mutex);
 
+    if (authorizer != NULL) {
+        mcp_secure_zero(token, sizeof(token));
+        return authorizer(c, authorizer_ud) == 0 ? 0 : -1;
+    }
+
+    int ok = 0;
     if (token[0] != '\0') {
         const char* hdr = csilk_ctx_get_header(c, "Authorization");
         if (hdr != NULL && strncasecmp(hdr, "Bearer ", 7) == 0 && mcp_token_equal(token, hdr + 7)) {
-            return 0;
+            ok = 1;
         }
-        return -1;
+    } else if (allow_anonymous) {
+        ok = 1;
     }
-    return allow_anonymous ? 0 : -1;
+    mcp_secure_zero(token, sizeof(token));
+    return ok ? 0 : -1;
 }
 
 static void
@@ -158,6 +260,14 @@ csilk_mcp_server_free(csilk_mcp_server_t* server)
 {
     if (!server) {
         return;
+    }
+
+    csilk_mutex_lock(&server->mutex);
+    csilk_server_t* bound = server->bound_http_server;
+    server->bound_http_server = NULL;
+    csilk_mutex_unlock(&server->mutex);
+    if (bound && csilk_server_get_ext(bound, "mcp") == server) {
+        csilk_server_set_ext(bound, "mcp", NULL, NULL);
     }
 
     csilk_mutex_lock(&server->mutex);
@@ -239,6 +349,15 @@ csilk_mcp_server_register_tool(csilk_mcp_server_t* server, csilk_wf_tool_entry_t
     entry->name = strdup(tool->name);
     entry->description = tool->description ? strdup(tool->description) : NULL;
     entry->parameters_json = tool->parameters_json ? strdup(tool->parameters_json) : NULL;
+    if (!entry->name || (tool->description && !entry->description) ||
+        (tool->parameters_json && !entry->parameters_json)) {
+        free(entry->name);
+        free(entry->description);
+        free(entry->parameters_json);
+        free(entry);
+        csilk_mutex_unlock(&server->mutex);
+        return -1;
+    }
     entry->fn = tool->fn;
     entry->user_data = tool->user_data;
 
@@ -280,6 +399,15 @@ csilk_mcp_server_register_resource(csilk_mcp_server_t* server,
     r->name = strdup(name);
     r->mime_type = strdup(mime_type ? mime_type : "text/plain");
     r->static_text = static_text ? strdup(static_text) : NULL;
+    if (!r->uri || !r->name || !r->mime_type || (static_text && !r->static_text)) {
+        free(r->uri);
+        free(r->name);
+        free(r->mime_type);
+        free(r->static_text);
+        free(r);
+        csilk_mutex_unlock(&server->mutex);
+        return -1;
+    }
     r->read_fn = read_fn;
     r->user_data = user_data;
 
@@ -315,6 +443,14 @@ csilk_mcp_server_register_prompt(csilk_mcp_server_t* server,
     p->name = strdup(name);
     p->description = description ? strdup(description) : NULL;
     p->prompt_template = strdup(prompt_template);
+    if (!p->name || (description && !p->description) || !p->prompt_template) {
+        free(p->name);
+        free(p->description);
+        free(p->prompt_template);
+        free(p);
+        csilk_mutex_unlock(&server->mutex);
+        return -1;
+    }
 
     server->prompts[server->prompt_count++] = p;
     csilk_mutex_unlock(&server->mutex);
@@ -358,8 +494,16 @@ static csilk_mcp_msg_t*
 handle_mcp_request(csilk_mcp_server_t* server, const csilk_mcp_msg_t* req)
 {
     if (!req || !req->method) {
+        if (req && !req->id) {
+            return NULL;
+        }
         return _csilk_mcp_msg_create_error(
             req ? req->id : NULL, CSILK_MCP_INVALID_REQUEST, "Invalid Request");
+    }
+
+    /* JSON-RPC 2.0 notifications have no id and must not receive a response. */
+    if (!req->id) {
+        return NULL;
     }
 
     if (strcmp(req->method, "initialize") == 0) {
@@ -500,6 +644,12 @@ handle_mcp_request(csilk_mcp_server_t* server, const csilk_mcp_msg_t* req)
             return _csilk_mcp_msg_create_error(req->id, CSILK_MCP_INVALID_PARAMS, "Missing uri");
         }
 
+        char* (*read_fn)(const char* uri, void* user_data) = NULL;
+        void* read_ud = NULL;
+        char* uri_copy = NULL;
+        char* mime_copy = NULL;
+        char* static_copy = NULL;
+
         csilk_mutex_lock(&server->mutex);
         csilk_mcp_resource_entry_t* matched = NULL;
         for (size_t i = 0; i < server->resource_count; i++) {
@@ -515,25 +665,38 @@ handle_mcp_request(csilk_mcp_server_t* server, const csilk_mcp_msg_t* req)
                 req->id, CSILK_MCP_INVALID_PARAMS, "Resource not found");
         }
 
-        char* dyn_text = NULL;
-        if (matched->read_fn) {
-            dyn_text = matched->read_fn(matched->uri, matched->user_data);
+        read_fn = matched->read_fn;
+        read_ud = matched->user_data;
+        uri_copy = strdup(matched->uri);
+        mime_copy = strdup(matched->mime_type ? matched->mime_type : "text/plain");
+        if (!read_fn) {
+            static_copy = strdup(matched->static_text ? matched->static_text : "");
         }
-        const char* final_text =
-            dyn_text ? dyn_text : (matched->static_text ? matched->static_text : "");
+        csilk_mutex_unlock(&server->mutex);
+
+        if (!uri_copy || !mime_copy || (!read_fn && !static_copy)) {
+            free(uri_copy);
+            free(mime_copy);
+            free(static_copy);
+            return _csilk_mcp_msg_create_error(req->id, CSILK_MCP_INTERNAL_ERROR, "Out of memory");
+        }
+
+        char*       dyn_text = read_fn ? read_fn(uri_copy, read_ud) : NULL;
+        const char* final_text = dyn_text ? dyn_text : (static_copy ? static_copy : "");
 
         csilk_json_t* res = csilk_json_object();
         csilk_json_t* arr = csilk_json_array();
         csilk_json_t* item = csilk_json_object();
-        csilk_json_add_string(item, "uri", matched->uri);
-        csilk_json_add_string(
-            item, "mimeType", matched->mime_type ? matched->mime_type : "text/plain");
+        csilk_json_add_string(item, "uri", uri_copy);
+        csilk_json_add_string(item, "mimeType", mime_copy);
         csilk_json_add_string(item, "text", final_text);
         csilk_json_array_append(arr, item);
         csilk_json_add_object(res, "contents", arr);
-        csilk_mutex_unlock(&server->mutex);
 
         free(dyn_text);
+        free(uri_copy);
+        free(mime_copy);
+        free(static_copy);
         return _csilk_mcp_msg_create_response(req->id, res);
     }
 
@@ -612,6 +775,67 @@ handle_mcp_request(csilk_mcp_server_t* server, const csilk_mcp_msg_t* req)
  * @param[in,out] server The MCP server handling the requests.
  * @return 0 on a clean EOF-driven exit, or -1 if @p server is NULL.
  */
+static int
+mcp_read_stdin_line(char** out_line, size_t* out_len)
+{
+    enum { MCP_SERVER_MAX_LINE = 4 * 1024 * 1024 };
+    size_t cap = 4096;
+    size_t len = 0;
+    char*  buf = malloc(cap);
+    if (!buf) {
+        return -1;
+    }
+    int ch;
+    int got_any = 0;
+    while ((ch = fgetc(stdin)) != EOF) {
+        got_any = 1;
+        if (ch == '\n') {
+            break;
+        }
+        if (len + 2 >= cap) {
+            if (cap >= MCP_SERVER_MAX_LINE) {
+                /* Discard remainder of oversized line. */
+                while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+                }
+                free(buf);
+                return -2;
+            }
+            size_t next_cap = cap * 2;
+            if (next_cap > MCP_SERVER_MAX_LINE) {
+                next_cap = MCP_SERVER_MAX_LINE;
+            }
+            char* nb = realloc(buf, next_cap);
+            if (!nb) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+            cap = next_cap;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (!got_any && ch == EOF) {
+        free(buf);
+        return 0; /* clean EOF */
+    }
+    buf[len] = '\0';
+    *out_line = buf;
+    *out_len = len;
+    return 1;
+}
+
+static int
+mcp_line_is_blank(const char* line, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        char c = line[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int
 csilk_mcp_server_start_stdio(csilk_mcp_server_t* server)
 {
@@ -619,45 +843,51 @@ csilk_mcp_server_start_stdio(csilk_mcp_server_t* server)
         return -1;
     }
 
-    char line[4096];
-    while (fgets(line, sizeof(line), stdin)) {
-        size_t len = strlen(line);
-        if (len == 0) {
+    for (;;) {
+        char*  line = NULL;
+        size_t len = 0;
+        int    rrc = mcp_read_stdin_line(&line, &len);
+        if (rrc == 0) {
+            break;
+        }
+        if (rrc == -2) {
+            static const char k_parse_err[] =
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,"
+                "\"message\":\"Parse error\"}}\n";
+            fputs(k_parse_err, stdout);
+            fflush(stdout);
+            continue;
+        }
+        if (rrc < 0) {
+            break;
+        }
+        if (mcp_line_is_blank(line, len)) {
+            free(line);
             continue;
         }
 
         csilk_mcp_msg_t* req = _csilk_mcp_msg_parse(line, len, NULL);
-        if (req) {
-            csilk_mcp_msg_t* resp = handle_mcp_request(server, req);
-            if (resp) {
-                char* out = _csilk_mcp_msg_serialize(resp, NULL);
-                if (out) {
-                    fprintf(stdout, "%s\n", out);
-                    fflush(stdout);
-                    free(out);
-                }
-                if (resp->id) {
-                    csilk_json_free(resp->id);
-                }
-                if (resp->result) {
-                    csilk_json_free(resp->result);
-                }
-                if (resp->error) {
-                    csilk_json_free(resp->error);
-                }
-                free(resp);
-            }
-            if (req->id) {
-                csilk_json_free(req->id);
-            }
-            if (req->params) {
-                csilk_json_free(req->params);
-            }
-            if (req->method) {
-                free(req->method);
-            }
-            free(req);
+        free(line);
+        if (!req) {
+            static const char k_parse_err[] =
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,"
+                "\"message\":\"Parse error\"}}\n";
+            fputs(k_parse_err, stdout);
+            fflush(stdout);
+            continue;
         }
+
+        csilk_mcp_msg_t* resp = handle_mcp_request(server, req);
+        if (resp) {
+            char* out = _csilk_mcp_msg_serialize(resp, NULL);
+            if (out) {
+                fprintf(stdout, "%s\n", out);
+                fflush(stdout);
+                free(out);
+            }
+            _csilk_mcp_msg_destroy(resp, NULL);
+        }
+        _csilk_mcp_msg_destroy(req, NULL);
     }
 
     return 0;
@@ -667,16 +897,27 @@ csilk_mcp_server_start_stdio(csilk_mcp_server_t* server)
 static void
 mcp_sse_post_handler(csilk_ctx_t* c)
 {
+    if (!mcp_origin_allowed(c)) {
+        mcp_reject_forbidden(c, "{\"error\":\"Forbidden origin\"}");
+        return;
+    }
     csilk_mcp_server_t* server = _csilk_mcp_server_for_ctx(c);
-    if (server != NULL && mcp_authorize(c, server) != 0) {
+    if (server == NULL || mcp_authorize(c, server) != 0) {
         mcp_reject_unauthorized(c);
+        return;
+    }
+    if (!mcp_content_type_is_json(csilk_ctx_get_header(c, "Content-Type"))) {
+        const char* err_str = "{\"error\":\"Unsupported Media Type\"}";
+        csilk_ctx_set_status(c, 415);
+        csilk_ctx_set_header(c, "Content-Type", "application/json");
+        csilk_ctx_set_response_body(c, err_str, strlen(err_str), 0);
         return;
     }
 
     size_t      body_len = 0;
     const char* body = csilk_ctx_get_body(c, &body_len);
 
-    if (!server || !body || body_len == 0) {
+    if (!body || body_len == 0) {
         csilk_ctx_set_status(c, 400);
         const char* err_str = "{\"error\":\"Invalid request\"}";
         csilk_ctx_set_response_body(c, err_str, strlen(err_str), 0);
@@ -692,9 +933,17 @@ mcp_sse_post_handler(csilk_ctx_t* c)
     }
 
     csilk_mcp_msg_t* resp = handle_mcp_request(server, req);
-    char*            out = resp ? _csilk_mcp_msg_serialize(resp, NULL) : NULL;
-    const char*      payload = out ? out : "{}";
-    size_t           payload_len = strlen(payload);
+    if (!resp) {
+        /* Notification accepted with no response frame. */
+        csilk_ctx_set_status(c, 202);
+        csilk_ctx_set_response_body(c, "", 0, 0);
+        _csilk_mcp_msg_destroy(req, NULL);
+        return;
+    }
+
+    char*       out = _csilk_mcp_msg_serialize(resp, NULL);
+    const char* payload = out ? out : "{}";
+    size_t      payload_len = strlen(payload);
 
     csilk_ctx_set_status(c, 200);
     csilk_ctx_set_header(c, "Content-Type", "application/json");
@@ -706,43 +955,33 @@ mcp_sse_post_handler(csilk_ctx_t* c)
         csilk_ctx_set_response_body(c, payload, payload_len, 0);
     }
 
-    if (out) {
-        /* Ownership transferred to ctx above; do not free here. */
-    }
-    if (resp) {
-        if (resp->id) {
-            csilk_json_free(resp->id);
-        }
-        if (resp->result) {
-            csilk_json_free(resp->result);
-        }
-        if (resp->error) {
-            csilk_json_free(resp->error);
-        }
-        free(resp);
-    }
-    if (req->id) {
-        csilk_json_free(req->id);
-    }
-    if (req->params) {
-        csilk_json_free(req->params);
-    }
-    if (req->method) {
-        free(req->method);
-    }
-    free(req);
+    _csilk_mcp_msg_destroy(resp, NULL);
+    _csilk_mcp_msg_destroy(req, NULL);
 }
 
 static void
 mcp_sse_get_handler(csilk_ctx_t* c)
 {
+    if (!mcp_origin_allowed(c)) {
+        mcp_reject_forbidden(c, "{\"error\":\"Forbidden origin\"}");
+        return;
+    }
     csilk_mcp_server_t* server = _csilk_mcp_server_for_ctx(c);
-    if (server != NULL && mcp_authorize(c, server) != 0) {
+    if (server == NULL || mcp_authorize(c, server) != 0) {
         mcp_reject_unauthorized(c);
         return;
     }
 
-    const char* prefix = (const char*)csilk_ctx_get_param(c, "_mcp_prefix");
+    char prefix_buf[sizeof(server->route_prefix)];
+    prefix_buf[0] = '\0';
+    csilk_mutex_lock(&server->mutex);
+    if (server->route_prefix[0] != '\0') {
+        snprintf(prefix_buf, sizeof(prefix_buf), "%s", server->route_prefix);
+    }
+    csilk_mutex_unlock(&server->mutex);
+
+    const char* prefix = prefix_buf[0] != '\0' ? prefix_buf
+                                               : (const char*)csilk_ctx_get_param(c, "_mcp_prefix");
     if (!prefix) {
         prefix = "/mcp";
     }
@@ -779,43 +1018,25 @@ mcp_ws_on_message(csilk_ctx_t* c, const uint8_t* payload, size_t len, int opcode
     }
 
     csilk_mcp_msg_t* resp = handle_mcp_request(server, req);
-    char*            out = resp ? _csilk_mcp_msg_serialize(resp, NULL) : strdup("{}");
-    const char*      out_payload = out ? out : "{}";
-
-    csilk_ws_send(c, (const uint8_t*)out_payload, strlen(out_payload), 0x1);
-
-    if (out) {
-        free(out);
-    }
     if (resp) {
-        if (resp->id) {
-            csilk_json_free(resp->id);
-        }
-        if (resp->result) {
-            csilk_json_free(resp->result);
-        }
-        if (resp->error) {
-            csilk_json_free(resp->error);
-        }
-        free(resp);
+        char*       out = _csilk_mcp_msg_serialize(resp, NULL);
+        const char* out_payload = out ? out : "{}";
+        csilk_ws_send(c, (const uint8_t*)out_payload, strlen(out_payload), 0x1);
+        free(out);
+        _csilk_mcp_msg_destroy(resp, NULL);
     }
-    if (req->id) {
-        csilk_json_free(req->id);
-    }
-    if (req->params) {
-        csilk_json_free(req->params);
-    }
-    if (req->method) {
-        free(req->method);
-    }
-    free(req);
+    _csilk_mcp_msg_destroy(req, NULL);
 }
 
 static void
 mcp_ws_handler(csilk_ctx_t* c)
 {
+    if (!mcp_origin_allowed(c)) {
+        mcp_reject_forbidden(c, "{\"error\":\"Forbidden origin\"}");
+        return;
+    }
     csilk_mcp_server_t* server = _csilk_mcp_server_for_ctx(c);
-    if (server != NULL && mcp_authorize(c, server) != 0) {
+    if (server == NULL || mcp_authorize(c, server) != 0) {
         mcp_reject_unauthorized(c);
         return;
     }
@@ -832,8 +1053,12 @@ csilk_mcp_server_bind_ws(csilk_mcp_server_t* server, csilk_app_t* app, const cha
     if (!server || !app) {
         return -1;
     }
-    if (csilk_app_server(app)) {
-        csilk_server_set_ext(csilk_app_server(app), "mcp", server, NULL);
+    csilk_server_t* http_srv = csilk_app_server(app);
+    if (http_srv) {
+        csilk_mutex_lock(&server->mutex);
+        server->bound_http_server = http_srv;
+        csilk_mutex_unlock(&server->mutex);
+        csilk_server_set_ext(http_srv, "mcp", server, mcp_server_ext_detach_cb);
     }
     const char* path = (ws_path && ws_path[0] != '\0') ? ws_path : "/mcp/ws";
     csilk_app_add_route(app, "GET", path, mcp_ws_handler);
@@ -861,20 +1086,31 @@ csilk_mcp_server_bind_app(csilk_mcp_server_t* server, csilk_app_t* app, const ch
         return -1;
     }
 
+    const char* pfx = route_prefix ? route_prefix : "/mcp";
+    size_t      pfx_len = strlen(pfx);
+    if (pfx_len >= sizeof(server->route_prefix) || pfx_len + 16 >= 256) {
+        return -1;
+    }
+
     /* Stash the MCP server in the owning HTTP server's per-server slot so the
      * registered handlers can recover it at request time via
      * csilk_ctx_get_server(c)->mcp_server (the handler signature carries no
      * per-request server pointer).  csilk_app_server() returns the app's HTTP
      * server, which exists after csilk_app_new(). */
     csilk_server_t* http_srv = csilk_app_server(app);
+    csilk_mutex_lock(&server->mutex);
+    snprintf(server->route_prefix, sizeof(server->route_prefix), "%s", pfx);
     if (http_srv) {
-        csilk_server_set_ext(http_srv, "mcp", server, NULL);
+        server->bound_http_server = http_srv;
+    }
+    csilk_mutex_unlock(&server->mutex);
+    if (http_srv) {
+        csilk_server_set_ext(http_srv, "mcp", server, mcp_server_ext_detach_cb);
     }
 
-    const char* pfx = route_prefix ? route_prefix : "/mcp";
-    char        msg_path[256];
-    char        sse_path[256];
-    char        ws_path[256];
+    char msg_path[256];
+    char sse_path[256];
+    char ws_path[256];
     snprintf(msg_path, sizeof(msg_path), "%s/message", pfx);
     snprintf(sse_path, sizeof(sse_path), "%s/sse", pfx);
     snprintf(ws_path, sizeof(ws_path), "%s/ws", pfx);

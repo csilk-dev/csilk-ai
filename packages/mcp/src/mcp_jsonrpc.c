@@ -40,8 +40,19 @@ _csilk_mcp_msg_parse(const char* buf, size_t len, csilk_arena_t* arena)
     }
 
     csilk_json_t* root = csilk_json_parse_len(buf, len);
-    if (!root) {
+    if (!root || !csilk_json_is_object(root)) {
+        csilk_json_free(root);
         return NULL;
+    }
+
+    csilk_json_t* j_ver = csilk_json_get(root, "jsonrpc");
+    if (j_ver) {
+        if (!csilk_json_is_string(j_ver) || strcmp(csilk_json_string_value(j_ver), "2.0") != 0) {
+            csilk_json_free(j_ver);
+            csilk_json_free(root);
+            return NULL;
+        }
+        csilk_json_free(j_ver);
     }
 
     csilk_mcp_msg_t* msg = NULL;
@@ -55,14 +66,7 @@ _csilk_mcp_msg_parse(const char* buf, size_t len, csilk_arena_t* arena)
         return NULL;
     }
     memset(msg, 0, sizeof(csilk_mcp_msg_t));
-
-    csilk_json_t* j_ver = csilk_json_get(root, "jsonrpc");
-    if (j_ver && csilk_json_is_string(j_ver)) {
-        snprintf(msg->jsonrpc, sizeof(msg->jsonrpc), "%s", csilk_json_string_value(j_ver));
-    } else {
-        snprintf(msg->jsonrpc, sizeof(msg->jsonrpc), "2.0");
-    }
-    csilk_json_free(j_ver);
+    snprintf(msg->jsonrpc, sizeof(msg->jsonrpc), "2.0");
 
     csilk_json_t* j_id = csilk_json_get(root, "id");
     if (j_id) {
@@ -200,8 +204,8 @@ _csilk_mcp_msg_create_error(csilk_json_t* id, int code, const char* message)
  *
  * @param[in] id     Request id to echo (may be NULL for notifications).
  * @param[in] result Result payload; ownership transferred to the returned
- *                   message (NULL allowed).  On failure the caller must
- *                   free @p result itself.
+ *                   message (NULL allowed).  On failure @p result is freed
+ *                   automatically.
  * @return A newly allocated csilk_mcp_msg_t, or NULL on allocation failure.
  *         The caller frees it with free().
  */

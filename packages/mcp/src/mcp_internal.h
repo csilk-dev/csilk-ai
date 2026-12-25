@@ -71,7 +71,9 @@ struct csilk_mcp_server_s {
     char auth_token[256];
     int  allow_anonymous;
     int (*authorizer)(csilk_ctx_t* c, void* user_data);
-    void* authorizer_user_data;
+    void*           authorizer_user_data;
+    char            route_prefix[192];
+    csilk_server_t* bound_http_server;
 };
 
 /**

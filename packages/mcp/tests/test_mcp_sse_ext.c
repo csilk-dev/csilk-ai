@@ -3,7 +3,7 @@
  * @brief Unit tests for MCP Server & Client SSE (Server-Sent Events) transport,
  * the HTTP SSE handler guard branches, and app-binding.
  *
- * The full JSON-RPC dispatch (initialize / tools/* / resources/* / prompts/*)
+ * The full JSON-RPC dispatch (initialize / tools, resources, prompts)
  * is exercised end-to-end by test_mcp_stdio.c via the stdio transport; this
  * file adds the SSE-specific surface: client construction guards, app binding,
  * and the handler guard branches (missing / empty / malformed bodies).
@@ -351,8 +351,7 @@ test_mcp_sse_post_integration(void)
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}",
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/list\"}",
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"prompts/list\"}",
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/"
-            "read\",\"params\":{\"uri\":\"csilk://dyn\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"csilk://dyn\"}}",
         };
         const char* expect[] = {
             "\"id\":5", "null_schema", "csilk://dyn", "greeting", "dyn:csilk://dyn"};
@@ -369,16 +368,13 @@ test_mcp_sse_post_integration(void)
             "{\"jsonrpc\":\"2.0\",\"id\":10}",
             "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"}",
             "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{}}",
-            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/"
-            "call\",\"params\":{\"name\":\"missing\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"missing\"}}",
             "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"resources/read\"}",
             "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/read\",\"params\":{}}",
-            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/"
-            "read\",\"params\":{\"uri\":\"csilk://missing\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/read\",\"params\":{\"uri\":\"csilk://missing\"}}",
             "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"prompts/get\"}",
             "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"prompts/get\",\"params\":{}}",
-            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"prompts/"
-            "get\",\"params\":{\"name\":\"missing\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"prompts/get\",\"params\":{\"name\":\"missing\"}}",
             "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"no/such/method\"}",
             "{invalid json body",
             "",
@@ -388,6 +384,48 @@ test_mcp_sse_post_integration(void)
             int  n = sse_send_and_read(err_cases[i], buf, sizeof(buf));
             assert(n > 0);
             assert(strstr(buf, "error") != NULL);
+        }
+    }
+    /* Origin (CSWSH/CSRF), Content-Type, and notification handling. */
+    {
+        struct {
+            const char* headers;
+            const char* body;
+            const char* expect_status;
+        } sec_cases[] = {
+            {"Origin: https://evil.example\r\n",
+             "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"ping\"}",
+             "403"},
+            {"Origin: http://localhost:3000\r\n",
+             "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ping\"}",
+             "200"},
+            {"Content-Type: text/plain\r\n",
+             "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"ping\"}",
+             "415"},
+            {"Content-Type: application/json\r\n",
+             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+             "202"},
+        };
+        for (size_t i = 0; i < sizeof(sec_cases) / sizeof(sec_cases[0]); i++) {
+            int sock = sse_connect_server();
+            assert(sock >= 0);
+            char req[1024];
+            snprintf(req,
+                     sizeof(req),
+                     "POST /mcp/message HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                     "Authorization: Bearer " MCP_TEST_TOKEN "\r\n"
+                     "%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     MCP_SSE_TEST_PORT,
+                     sec_cases[i].headers,
+                     strlen(sec_cases[i].body),
+                     sec_cases[i].body);
+            assert(send(sock, req, strlen(req), 0) > 0);
+            char    buf[4096] = {0};
+            ssize_t n = recv(sock, buf, sizeof(buf) - 1, 0);
+            assert(n > 0);
+            buf[n] = '\0';
+            assert(strstr(buf, sec_cases[i].expect_status) != NULL);
+            close(sock);
         }
     }
     /* GET /mcp/sse endpoint event */

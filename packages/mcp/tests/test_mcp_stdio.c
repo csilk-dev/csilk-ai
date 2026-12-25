@@ -168,6 +168,16 @@ test_prompts(void)
     printf("  passed\n");
 }
 
+static void
+test_notification_and_parse_error(void)
+{
+    printf("Testing MCP stdio notification suppression and -32700 parse error...\n");
+    const char* input = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+                        "{not-valid-json\n";
+    run_stdio_test(input, "-32700");
+    printf("  passed\n");
+}
+
 int
 main(void)
 {
@@ -179,6 +189,7 @@ main(void)
     test_prompts();
     test_invalid_method();
     test_missing_params();
+    test_notification_and_parse_error();
     printf("All test_mcp_stdio tests passed!\n");
     return 0;
 }
