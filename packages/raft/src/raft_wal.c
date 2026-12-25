@@ -392,6 +392,15 @@ _raft_wal_append_locked(
     node->last_log_index = next_index;
 
     if (_csilk_raft_wal_maybe_sync(&node->wal_store, 0) != 0) {
+        /* The frame is not durable: undo it completely (memory + file) so
+         * the caller's failure is accurate and the log stays contiguous. */
+        csilk_raft_log_entry_t* ent = &node->entries[--node->entry_count];
+        free(ent->data);
+        ent->data = NULL;
+        node->last_log_index = next_index - 1ULL;
+        if (node->wal_store.fd >= 0) {
+            (void)_csilk_raft_wal_truncate(&node->wal_store, wal_offset);
+        }
         return -1;
     }
 
@@ -417,6 +426,15 @@ _raft_wal_truncate_from_locked(csilk_raft_node_t* node, uint64_t from_index)
     }
 
     uint64_t new_wal_size = node->entries[pos].wal_offset;
+    /* Shrink the file first: if that fails the in-memory log must still match
+     * the on-disk WAL, otherwise later appends land after stale records and
+     * recovery sees a non-contiguous index sequence. */
+    if (node->wal_store.fd >= 0) {
+        if (_csilk_raft_wal_truncate(&node->wal_store, new_wal_size) != 0) {
+            return -1;
+        }
+    }
+
     for (size_t i = pos; i < node->entry_count; i++) {
         free(node->entries[i].data);
         node->entries[i].data = NULL;
@@ -429,12 +447,6 @@ _raft_wal_truncate_from_locked(csilk_raft_node_t* node, uint64_t from_index)
     }
 
     _raft_membership_on_truncate_locked(node, from_index);
-
-    if (node->wal_store.fd >= 0) {
-        if (_csilk_raft_wal_truncate(&node->wal_store, new_wal_size) != 0) {
-            return -1;
-        }
-    }
     return 0;
 }
 
@@ -450,10 +462,26 @@ _raft_wal_compact_prefix_locked(csilk_raft_node_t* node,
         return 0;
     }
 
+    /* Raft Figure 13, rules 6-7: retain the suffix after the snapshot only
+     * when the local log has an entry at last_included_index with the same
+     * term. Otherwise the whole log conflicts with the snapshot (e.g. an
+     * uncommitted minority-branch tail) and must be discarded, or those
+     * entries would sit after a base with a newer term and break Log
+     * Matching. */
+    int keep_suffix = (_raft_log_term_at_locked(node, last_included_index) == last_included_term);
+
     size_t drop_count = 0;
-    while (drop_count < node->entry_count &&
-           node->entries[drop_count].index <= last_included_index) {
-        drop_count++;
+    if (keep_suffix) {
+        while (drop_count < node->entry_count &&
+               node->entries[drop_count].index <= last_included_index) {
+            drop_count++;
+        }
+    } else {
+        drop_count = node->entry_count;
+        if (node->last_log_index > last_included_index) {
+            _raft_membership_on_truncate_locked(node, last_included_index + 1ULL);
+        }
+        node->last_log_index = last_included_index;
     }
     size_t remain = node->entry_count - drop_count;
 
@@ -505,7 +533,7 @@ _raft_wal_compact_prefix_locked(csilk_raft_node_t* node,
         close(node->wal_store.fd);
         node->wal_store.fd = -1;
 
-        if (rename(tmp_path, node->wal_path) != 0) {
+        if (_csilk_raft_wal_rename_replace(tmp_path, node->wal_path) != 0) {
             unlink(tmp_path);
             free(tmp_path);
             free(new_offsets);

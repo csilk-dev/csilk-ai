@@ -29,6 +29,12 @@ typedef enum {
 
 /**
  * @brief WAL fsync durability policy for Raft persistence.
+ *
+ * Only CSILK_RAFT_SYNC_ALWAYS is crash-safe in the Raft sense: a follower
+ * acknowledges AppendEntries only after the entries are fsynced. With BATCH
+ * or INTERVAL_MS an acknowledgement may precede the fsync, so a power loss
+ * on a majority can lose entries that were reported committed. Use those
+ * policies only when that trade-off is acceptable.
  */
 typedef enum {
     CSILK_RAFT_SYNC_ALWAYS = 0,     /**< fsync/fdatasync on every log append (default). */

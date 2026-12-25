@@ -147,6 +147,10 @@ _raft_snapshot_install_locked(csilk_raft_node_t* node,
     node->snapshot_len = len;
     node->snapshot_last_index = last_included_index;
     node->snapshot_last_term = last_included_term;
+    /* A new snapshot invalidates every in-flight chunked transfer. */
+    for (size_t i = 0; i < node->peer_count; i++) {
+        node->peers[i].snapshot_offset = 0;
+    }
 
     if (last_included_index > node->log_base_index) {
         if (_raft_wal_compact_prefix_locked(node, last_included_index, last_included_term) != 0) {
@@ -165,14 +169,19 @@ csilk_raft_snapshot_create(csilk_raft_node_t* node, const uint8_t* state_data, s
     }
 
     csilk_mutex_lock(&node->mutex);
-    uint64_t snap_idx = node->commit_index;
+    /* Snapshot only what the state machine has actually applied: with an
+     * apply callback, entries in (last_applied, commit_index] have not been
+     * delivered yet and compacting them away would lose them forever. */
+    uint64_t snap_idx = node->apply_cb ? node->last_applied : node->commit_index;
     uint64_t snap_term = _raft_log_term_at_locked(node, snap_idx);
 
     if (_raft_snapshot_install_locked(node, snap_idx, snap_term, state_data, state_len) != 0) {
         csilk_mutex_unlock(&node->mutex);
         return -1;
     }
-    node->last_applied = snap_idx;
+    if (node->last_applied < snap_idx) {
+        node->last_applied = snap_idx;
+    }
     csilk_mutex_unlock(&node->mutex);
 
     return 0;
@@ -187,19 +196,23 @@ csilk_raft_snapshot_restore(csilk_raft_node_t* node,
         return -1;
     }
 
-    uint8_t* copy = malloc(snapshot_len);
-    if (!copy) {
+    csilk_mutex_lock(&node->mutex);
+    /* Replace the snapshot payload at its current (index, term) through the
+     * normal install path so it is persisted like any other snapshot. The
+     * commit index never moves backwards. */
+    uint64_t snap_idx = node->snapshot_last_index;
+    uint64_t snap_term = node->snapshot_last_term;
+    if (_raft_snapshot_install_locked(node, snap_idx, snap_term, snapshot_data, snapshot_len) !=
+        0) {
+        csilk_mutex_unlock(&node->mutex);
         return -1;
     }
-    memcpy(copy, snapshot_data, snapshot_len);
-
-    csilk_mutex_lock(&node->mutex);
-    free(node->snapshot_data);
-    node->snapshot_data = copy;
-    node->snapshot_len = snapshot_len;
-    node->commit_index = node->last_applied;
-    uint64_t                       snap_idx = node->snapshot_last_index;
-    uint64_t                       snap_term = node->snapshot_last_term;
+    if (node->last_applied < snap_idx) {
+        node->last_applied = snap_idx;
+    }
+    if (node->commit_index < snap_idx) {
+        node->commit_index = snap_idx;
+    }
     csilk_raft_snapshot_apply_cb_t cb = node->snapshot_apply_cb;
     void*                          ud = node->apply_user_data;
     csilk_mutex_unlock(&node->mutex);

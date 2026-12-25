@@ -59,6 +59,10 @@ CSILK_INTERNAL int      _csilk_raft_wal_fsync_fd(int fd);
 CSILK_INTERNAL int      _csilk_raft_wal_fsync_dir(const char* file_path);
 CSILK_INTERNAL int      _csilk_raft_wal_mkdir_p(const char* dir);
 CSILK_INTERNAL int _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len);
+/** @brief Atomically replace @p path with @p tmp_path (POSIX rename(); on
+ *  Windows MoveFileEx with REPLACE_EXISTING, since rename() fails there when
+ *  the destination exists). 0 on success. */
+CSILK_INTERNAL int _csilk_raft_wal_rename_replace(const char* tmp_path, const char* path);
 CSILK_INTERNAL uint64_t _csilk_raft_wal_now_ms(void);
 
 /* ── Synchronous WAL handle operations ─────────────────────────────────── */

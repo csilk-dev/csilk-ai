@@ -139,13 +139,29 @@ raft_send_packet_locked(csilk_raft_node_t* node,
     return 0;
 }
 
-static void
+/* Adopt a higher term as follower. The new term (and cleared vote) must be
+ * durable before the node acts on it: replying to an RPC at a term that a
+ * crash could forget allows a second vote in the same term. On a persistence
+ * failure the in-memory state is rolled back and -1 is returned; callers must
+ * then drop the triggering RPC without replying. */
+static int
 raft_step_down_locked(csilk_raft_node_t* node, uint64_t new_term)
 {
+    uint64_t          old_term = node->current_term;
+    csilk_raft_role_t old_role = node->role;
+    char              old_vote[sizeof(node->voted_for)];
+    memcpy(old_vote, node->voted_for, sizeof(old_vote));
+
     node->current_term = new_term;
     node->role = CSILK_RAFT_ROLE_FOLLOWER;
     node->voted_for[0] = '\0';
-    (void)_raft_wal_save_meta_locked(node);
+    if (_raft_wal_save_meta_locked(node) != 0) {
+        node->current_term = old_term;
+        node->role = old_role;
+        memcpy(node->voted_for, old_vote, sizeof(old_vote));
+        return -1;
+    }
+    return 0;
 }
 
 /* Re-entrancy guard: a user apply callback that calls back into a public API
@@ -487,17 +503,28 @@ raft_become_leader_locked(csilk_raft_node_t* node)
 void
 _raft_start_election_locked(csilk_raft_node_t* node, uint64_t now_ms)
 {
+    uint64_t          old_term = node->current_term;
+    csilk_raft_role_t old_role = node->role;
+    char              old_vote[sizeof(node->voted_for)];
+    memcpy(old_vote, node->voted_for, sizeof(old_vote));
+
     node->role = CSILK_RAFT_ROLE_CANDIDATE;
     node->current_term++;
     snprintf(node->voted_for, sizeof(node->voted_for), "%u", node->config.node_id);
-    (void)_raft_wal_save_meta_locked(node);
+    node->last_heartbeat_time = now_ms;
+    node->election_timeout_ms = _raft_pick_timeout_locked(node);
+    if (_raft_wal_save_meta_locked(node) != 0) {
+        /* Never campaign in a term (or with a self-vote) that is not
+         * durable; retry after the next election timeout. */
+        node->current_term = old_term;
+        node->role = old_role;
+        memcpy(node->voted_for, old_vote, sizeof(old_vote));
+        return;
+    }
 
     for (size_t i = 0; i < node->peer_count; i++) {
         node->peers[i].vote_granted = 0;
     }
-
-    node->last_heartbeat_time = now_ms;
-    node->election_timeout_ms = _raft_pick_timeout_locked(node);
 
     if (_raft_membership_is_election_won_locked(node)) {
         raft_become_leader_locked(node);
@@ -572,8 +599,8 @@ raft_handle_rv_req_locked(csilk_raft_node_t* node,
         return;
     }
 
-    if (req.term > node->current_term) {
-        raft_step_down_locked(node, req.term);
+    if (req.term > node->current_term && raft_step_down_locked(node, req.term) != 0) {
+        return; /* new term not durable: do not answer */
     }
 
     csilk_raft_rv_resp_t resp;
@@ -597,10 +624,17 @@ raft_handle_rv_req_locked(csilk_raft_node_t* node,
             (req.last_log_term == my_last_term && req.last_log_index >= node->last_log_index);
 
         if (can_vote && up_to_date) {
+            char prev_vote[sizeof(node->voted_for)];
+            memcpy(prev_vote, node->voted_for, sizeof(prev_vote));
             snprintf(node->voted_for, sizeof(node->voted_for), "%s", cand_str);
-            (void)_raft_wal_save_meta_locked(node);
-            node->last_heartbeat_time = _csilk_raft_now_ms();
-            resp.vote_granted = 1;
+            if (_raft_wal_save_meta_locked(node) != 0) {
+                /* A vote that a crash could forget enables a second vote in
+                 * the same term: refuse it. */
+                memcpy(node->voted_for, prev_vote, sizeof(prev_vote));
+            } else {
+                node->last_heartbeat_time = _csilk_raft_now_ms();
+                resp.vote_granted = 1;
+            }
         }
     }
 
@@ -627,7 +661,7 @@ raft_handle_rv_resp_locked(csilk_raft_node_t*        node,
     }
 
     if (resp.term > node->current_term) {
-        raft_step_down_locked(node, resp.term);
+        (void)raft_step_down_locked(node, resp.term);
         return;
     }
 
@@ -661,8 +695,12 @@ raft_handle_ae_req_locked(csilk_raft_node_t* node,
         return;
     }
 
-    if (req.term > node->current_term) {
-        raft_step_down_locked(node, req.term);
+    if (req.term > node->current_term && raft_step_down_locked(node, req.term) != 0) {
+        for (size_t i = 0; i < entry_count; i++) {
+            free(entries[i].data);
+        }
+        free(entries);
+        return; /* new term not durable: do not answer */
     }
 
     csilk_raft_ae_resp_t resp;
@@ -774,7 +812,7 @@ raft_handle_ae_resp_locked(csilk_raft_node_t*        node,
     }
 
     if (resp.term > node->current_term) {
-        raft_step_down_locked(node, resp.term);
+        (void)raft_step_down_locked(node, resp.term);
         return;
     }
 
@@ -819,8 +857,8 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
         return;
     }
 
-    if (req.term > node->current_term) {
-        raft_step_down_locked(node, req.term);
+    if (req.term > node->current_term && raft_step_down_locked(node, req.term) != 0) {
+        return; /* new term not durable: do not answer */
     }
 
     csilk_raft_is_resp_t resp;
@@ -839,9 +877,31 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
     }
     node->last_heartbeat_time = _csilk_raft_now_ms();
 
-    if (req.last_included_index <= node->snapshot_last_index) {
+    /* Stale snapshot: everything up to commit_index / last_applied is already
+     * committed here, so installing an older snapshot would roll the state
+     * machine back. Ack it so the leader moves on to AppendEntries. */
+    if (req.last_included_index <= node->snapshot_last_index ||
+        req.last_included_index <= node->commit_index ||
+        req.last_included_index <= node->last_applied) {
         resp.success = 1;
         resp.next_offset = req.total_len;
+        goto send_reply;
+    }
+
+    /* A chunk of a different snapshot than the one being reassembled (the
+     * leader took a newer snapshot mid-transfer): drop the partial buffer and
+     * ask for offset 0, otherwise the leader retries the same non-zero offset
+     * forever. */
+    if (req.offset != 0 && node->snap_rx_buf &&
+        (req.last_included_index != node->snap_rx_index ||
+         req.total_len != (uint64_t)node->snap_rx_total)) {
+        free(node->snap_rx_buf);
+        node->snap_rx_buf = NULL;
+        node->snap_rx_total = 0;
+        node->snap_rx_received = 0;
+        node->snap_rx_index = 0;
+        node->snap_rx_term = 0;
+        resp.next_offset = 0;
         goto send_reply;
     }
 
@@ -886,7 +946,9 @@ raft_handle_is_req_locked(csilk_raft_node_t* node,
                                           node->snap_rx_total) != 0) {
             resp.success = 0;
         } else {
-            node->last_applied = node->snap_rx_index;
+            if (node->last_applied < node->snap_rx_index) {
+                node->last_applied = node->snap_rx_index;
+            }
             if (node->snapshot_apply_cb && node->snapshot_data) {
                 /* Defer the snapshot callback: record the pending flag so the
                  * caller can invoke snapshot_apply_cb AFTER releasing mutex. */
@@ -928,7 +990,7 @@ raft_handle_is_resp_locked(csilk_raft_node_t*        node,
     }
 
     if (resp.term > node->current_term) {
-        raft_step_down_locked(node, resp.term);
+        (void)raft_step_down_locked(node, resp.term);
         return;
     }
 

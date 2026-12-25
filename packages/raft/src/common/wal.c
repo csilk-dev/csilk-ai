@@ -158,6 +158,9 @@ _csilk_raft_wal_writev_all(int fd, const struct iovec* iov, int iovcnt)
                 }
                 return -1;
             }
+            if (n == 0) {
+                return -1; /* no progress: avoid spinning forever */
+            }
             p += (size_t)n;
             rem -= (size_t)n;
         }
@@ -323,6 +326,20 @@ _csilk_raft_wal_mkdir_p(const char* dir)
 }
 
 int
+_csilk_raft_wal_rename_replace(const char* tmp_path, const char* path)
+{
+    if (!tmp_path || !path) {
+        return -1;
+    }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0
+                                                                                            : -1;
+#else
+    return rename(tmp_path, path);
+#endif
+}
+
+int
 _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len)
 {
     if (!path || (!data && len > 0)) {
@@ -362,7 +379,7 @@ _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len)
         return -1;
     }
 
-    if (rename(tmp_path, path) != 0) {
+    if (_csilk_raft_wal_rename_replace(tmp_path, path) != 0) {
         unlink(tmp_path);
         free(tmp_path);
         return -1;
@@ -650,7 +667,15 @@ wal_async_thread_fn(void* arg)
                         break;
                     }
                 }
-                if (!seen && sync_fd_count < sizeof(sync_fds) / sizeof(sync_fds[0])) {
+                if (!seen && sync_fd_count == sizeof(sync_fds) / sizeof(sync_fds[0])) {
+                    /* Table full: flush what we have instead of silently
+                     * skipping fsync for the 65th+ distinct fd. */
+                    for (size_t i = 0; i < sync_fd_count; i++) {
+                        (void)_csilk_raft_wal_fsync_fd(sync_fds[i]);
+                    }
+                    sync_fd_count = 0;
+                }
+                if (!seen) {
                     sync_fds[sync_fd_count++] = task->fd;
                 }
             }
@@ -748,9 +773,16 @@ wal_async_enqueue_common(
         return -1;
     }
     if (!writer->thread_started) {
-        if (csilk_thread_create(&writer->thread, wal_async_thread_fn, writer) == 0) {
-            writer->thread_started = 1;
+        if (csilk_thread_create(&writer->thread, wal_async_thread_fn, writer) != 0) {
+            /* Without a writer thread the task would never drain and a later
+             * flush would wait forever: fail the enqueue instead (the caller
+             * keeps ownership of frame_buf, as on the shutdown path). */
+            csilk_mutex_unlock(&writer->mutex);
+            free(task->path);
+            free(task);
+            return -1;
         }
+        writer->thread_started = 1;
     }
     if (writer->tail) {
         writer->tail->next = task;

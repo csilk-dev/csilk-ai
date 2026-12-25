@@ -334,9 +334,14 @@ csilk_raft_node_start(csilk_raft_node_t* node)
     node->election_timeout_ms = _raft_pick_timeout_locked(node);
 
     if (node->peer_count == 0) {
-        node->role = CSILK_RAFT_ROLE_LEADER;
+        uint64_t prev_term = node->current_term;
         node->current_term++;
-        (void)_raft_wal_save_meta_locked(node);
+        if (_raft_wal_save_meta_locked(node) != 0) {
+            node->current_term = prev_term;
+            csilk_mutex_unlock(&node->mutex);
+            return -1;
+        }
+        node->role = CSILK_RAFT_ROLE_LEADER;
     } else if (node->listen_fd >= 0 && !node->transport_running) {
         node->transport_stop = 0;
         if (csilk_thread_create(&node->transport_thread, raft_transport_loop, node) == 0) {

@@ -430,6 +430,113 @@ test_snapshot_install_malformed_offset_and_reset(void)
     printf("  passed\n");
 }
 
+/* Feed one InstallSnapshot chunk to @p node and decode the reply. */
+static void
+send_is_chunk(csilk_raft_node_t*    node,
+              uint64_t              idx,
+              uint64_t              term,
+              uint64_t              total,
+              uint64_t              offset,
+              const uint8_t*        data,
+              uint32_t              chunk_len,
+              int                   done,
+              csilk_raft_is_resp_t* out)
+{
+    static uint8_t      pkt[CSILK_RAFT_RPC_MAX_PACKET];
+    uint8_t             reply[512];
+    csilk_raft_is_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.term = 6;
+    req.leader_id = 1;
+    req.last_included_index = idx;
+    req.last_included_term = term;
+    req.total_len = total;
+    req.offset = offset;
+    req.chunk_len = chunk_len;
+    req.done = done ? 1U : 0U;
+    int plen = _raft_rpc_encode_is_req(
+        &req, data, pkt + sizeof(csilk_raft_hdr_t), sizeof(pkt) - sizeof(csilk_raft_hdr_t));
+    assert(plen > 0);
+    assert(_csilk_raft_rpc_encode_hdr(
+               CSILK_RAFT_MSG_INSTALL_SNAPSHOT_REQ, 6, (uint32_t)plen, pkt, sizeof(pkt)) > 0);
+    size_t rlen = 0;
+    assert(_raft_handle_rpc_packet(
+               node, pkt, sizeof(csilk_raft_hdr_t) + (size_t)plen, NULL, reply, sizeof(reply),
+               &rlen) == 0);
+    assert(rlen > sizeof(csilk_raft_hdr_t));
+    assert(_raft_rpc_decode_is_resp(
+               reply + sizeof(csilk_raft_hdr_t), rlen - sizeof(csilk_raft_hdr_t), out) == 0);
+}
+
+static csilk_raft_node_t*
+new_follower_with_log(uint64_t n, uint64_t term)
+{
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 2;
+    cfg.cluster_size = 3;
+    csilk_raft_node_t* f = csilk_raft_node_new(&cfg);
+    assert(f != NULL);
+    csilk_mutex_lock(&f->mutex);
+    for (uint64_t i = 0; i < n; i++) {
+        assert(_raft_wal_append_locked(f, term, (const uint8_t*)"x", 1, NULL) == 0);
+    }
+    csilk_mutex_unlock(&f->mutex);
+    return f;
+}
+
+static void
+test_snapshot_install_safety(void)
+{
+    printf("Testing InstallSnapshot stale/conflict/livelock safety...\n");
+    const uint8_t        state[4] = {9, 8, 7, 6};
+    csilk_raft_is_resp_t resp;
+
+    /* 1. A snapshot older than commit_index must not roll the state back. */
+    csilk_raft_node_t* f = new_follower_with_log(0, 0);
+    csilk_mutex_lock(&f->mutex);
+    f->commit_index = 100;
+    f->last_applied = 100;
+    csilk_mutex_unlock(&f->mutex);
+    send_is_chunk(f, 50, 3, sizeof(state), 0, state, sizeof(state), 1, &resp);
+    assert(resp.success == 1 && resp.next_offset == sizeof(state));
+    assert(csilk_raft_snapshot_load(f, NULL, NULL, NULL, NULL) == -1); /* not installed */
+    assert(csilk_raft_get_last_applied(f) == 100);
+    csilk_raft_node_free(f);
+
+    /* 2. Conflicting tail (term 2 entries vs snapshot term 5 at index 10) is
+     *    discarded instead of being kept after the new base. */
+    f = new_follower_with_log(15, 2);
+    send_is_chunk(f, 10, 5, sizeof(state), 0, state, sizeof(state), 1, &resp);
+    assert(resp.success == 1);
+    assert(csilk_raft_get_last_log_index(f) == 10);
+    assert(csilk_raft_get_log_entry(f, 11, NULL, NULL, NULL) == -1);
+    csilk_raft_node_free(f);
+
+    /*    ...while a matching entry at last_included_index keeps the suffix. */
+    f = new_follower_with_log(15, 5);
+    send_is_chunk(f, 10, 5, sizeof(state), 0, state, sizeof(state), 1, &resp);
+    assert(resp.success == 1);
+    assert(csilk_raft_get_last_log_index(f) == 15);
+    assert(csilk_raft_get_log_entry(f, 11, NULL, NULL, NULL) == 0);
+    csilk_raft_node_free(f);
+
+    /* 3. Leader switched to a newer snapshot mid-transfer: the follower must
+     *    reset and request offset 0 instead of livelocking on offset 8192. */
+    f = new_follower_with_log(0, 0);
+    uint8_t* big = calloc(1, 30000);
+    assert(big != NULL);
+    send_is_chunk(f, 10, 2, 20000, 0, big, 8192, 0, &resp);
+    assert(resp.success == 1 && resp.next_offset == 8192);
+    send_is_chunk(f, 20, 3, 30000, 8192, big, 8192, 0, &resp);
+    assert(resp.success == 0 && resp.next_offset == 0);
+    send_is_chunk(f, 20, 3, 30000, 0, big, 8192, 0, &resp);
+    assert(resp.success == 1 && resp.next_offset == 8192);
+    free(big);
+    csilk_raft_node_free(f);
+    printf("  passed\n");
+}
+
 int
 main(void)
 {
@@ -445,6 +552,7 @@ main(void)
     test_snapshot_disk_compaction_and_recovery();
     test_snapshot_install_chunked_rpc();
     test_snapshot_install_malformed_offset_and_reset();
+    test_snapshot_install_safety();
 
     printf("All test_raft_snapshot tests passed successfully!\n");
     return 0;
