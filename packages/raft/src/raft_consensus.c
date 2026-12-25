@@ -56,19 +56,6 @@ _raft_pick_timeout_locked(csilk_raft_node_t* node)
     return min_ms + (uint64_t)(raft_rng_next(&node->rng_state) % (uint32_t)span);
 }
 
-static size_t
-raft_cluster_majority_locked(const csilk_raft_node_t* node)
-{
-    size_t total = node->config.cluster_size;
-    if (total < node->peer_count + 1U) {
-        total = node->peer_count + 1U;
-    }
-    if (total == 0) {
-        total = 1;
-    }
-    return (total / 2U) + 1U;
-}
-
 static int
 raft_ensure_peer_resolved_locked(csilk_raft_peer_t* peer)
 {
@@ -126,7 +113,7 @@ raft_send_packet_locked(csilk_raft_node_t* node,
         return -1;
     }
     int r = sendto(node->listen_fd,
-                   pkt,
+                   (const char*)pkt,
                    pkt_len,
                    0,
                    (const struct sockaddr*)&peer->addr_in,

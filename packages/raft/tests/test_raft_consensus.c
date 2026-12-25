@@ -151,8 +151,6 @@ test_raft_three_node_election_and_replication(void)
 /* Node stop is idempotent; tick drives election/heartbeat timers; apply-cb
  * + committed replay exercise the snapshot-apply and per-entry callbacks.
  * All pure state-machine logic, no live transport required. */
-static int g_apply_calls = 0;
-
 static void
 on_raft_entry(uint64_t index, uint64_t term, const uint8_t* data, size_t len, void* user_data)
 {
@@ -329,8 +327,8 @@ test_raft_apply_delivers_every_entry_in_order(void)
 static void
 test_raft_replay_applies_snapshot_before_entries(void)
 {
-    char dir[] = "/tmp/csilk_raft_replay_XXXXXX";
-    assert(csilk_test_mkdtemp(dir) != nullptr);
+    char dir[512];
+    assert(csilk_test_mkdtemp_prefix(dir, sizeof(dir), "csilk_raft_replay") != nullptr);
 
     csilk_raft_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -368,9 +366,7 @@ test_raft_replay_applies_snapshot_before_entries(void)
     assert(lg.kind[2] == 'E' && lg.index[2] == 5);
 
     csilk_raft_node_free(node);
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
-    (void)system(cmd);
+    csilk_test_rm_rf(dir);
     printf("test_raft_replay_applies_snapshot_before_entries passed\n");
 }
 

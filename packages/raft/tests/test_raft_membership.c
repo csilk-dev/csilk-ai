@@ -520,8 +520,8 @@ new_follower(const char* wal_dir)
 static void
 test_topology_cb_reentrancy_and_persistence(void)
 {
-    char  tmpl[] = "/tmp/csilk_raft_memb_XXXXXX";
-    char* dir = csilk_test_mkdtemp(tmpl);
+    char  dir_buf[512];
+    char* dir = csilk_test_mkdtemp_prefix(dir_buf, sizeof(dir_buf), "csilk_raft_memb1");
     assert(dir != nullptr);
 
     const char* c_old[] = {"1", "2"};
@@ -560,14 +560,12 @@ test_topology_cb_reentrancy_and_persistence(void)
     assert(has3 && !has9);
     csilk_raft_node_free(f);
 
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
-    (void)system(cmd);
+    csilk_test_rm_rf(dir);
 
     /* 3. An uncommitted C_old,new still in the WAL is replayed on restart
      *    (no membership.bin yet). */
-    char  tmpl2[] = "/tmp/csilk_raft_memb_XXXXXX";
-    char* dir2 = csilk_test_mkdtemp(tmpl2);
+    char  dir2_buf[512];
+    char* dir2 = csilk_test_mkdtemp_prefix(dir2_buf, sizeof(dir2_buf), "csilk_raft_memb2");
     assert(dir2 != nullptr);
     f = new_follower(dir2);
     send_ae_entry(f, 0, 0, 0, joint, joint_len);
@@ -577,8 +575,7 @@ test_topology_cb_reentrancy_and_persistence(void)
     assert(m.state == CSILK_RAFT_CONF_JOINT);
     assert(m.new_count == 3 && m.joint_index == 1);
     csilk_raft_node_free(f);
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir2);
-    (void)system(cmd);
+    csilk_test_rm_rf(dir2);
 
     printf("test_topology_cb_reentrancy_and_persistence passed\n");
 }

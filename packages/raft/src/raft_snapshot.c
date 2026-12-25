@@ -27,7 +27,7 @@ _raft_snapshot_load_disk_locked(csilk_raft_node_t* node)
         return 0;
     }
 
-    int fd = open(node->snap_path, O_RDONLY);
+    int fd = open(node->snap_path, O_RDONLY | CSILK_WAL_O_BINARY);
     if (fd < 0) {
         if (errno == ENOENT) {
             return 0;

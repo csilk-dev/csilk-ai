@@ -279,7 +279,7 @@ _raft_membership_load_locked(csilk_raft_node_t* node)
     if (!node || !node->memb_path) {
         return 0;
     }
-    int fd = open(node->memb_path, O_RDONLY);
+    int fd = open(node->memb_path, O_RDONLY | CSILK_WAL_O_BINARY);
     if (fd < 0) {
         return errno == ENOENT ? 0 : -1;
     }

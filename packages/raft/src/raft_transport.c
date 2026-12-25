@@ -172,7 +172,7 @@ raft_transport_loop(void* arg)
                     struct sockaddr_in src_addr = {0};
                     socklen_t          slen = sizeof(src_addr);
                     ssize_t            n = recvfrom(fd,
-                                                    rx_buf,
+                                                    (char*)rx_buf,
                                                     CSILK_RAFT_RPC_MAX_PACKET,
                                                     0,
                                                     (struct sockaddr*)&src_addr,
@@ -193,8 +193,12 @@ raft_transport_loop(void* arg)
                                                     CSILK_RAFT_RPC_MAX_PACKET,
                                                     &reply_len) == 0 &&
                             reply_len > 0) {
-                            (void)sendto(
-                                fd, tx_buf, reply_len, 0, (const struct sockaddr*)&src_addr, slen);
+                            (void)sendto(fd,
+                                         (const char*)tx_buf,
+                                         reply_len,
+                                         0,
+                                         (const struct sockaddr*)&src_addr,
+                                         slen);
                         }
                     }
                 }

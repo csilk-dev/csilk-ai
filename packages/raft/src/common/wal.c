@@ -301,18 +301,28 @@ _csilk_raft_wal_mkdir_p(const char* dir)
     }
 
     size_t len = strlen(tmp);
-    while (len > 1 && tmp[len - 1] == '/') {
+    size_t min_len = 1;
+    if (len >= 2 &&
+        ((tmp[0] >= 'A' && tmp[0] <= 'Z') || (tmp[0] >= 'a' && tmp[0] <= 'z')) &&
+        tmp[1] == ':') {
+        min_len = 2;
+        if (len >= 3 && (tmp[2] == '/' || tmp[2] == '\\')) {
+            min_len = 3;
+        }
+    }
+    while (len > min_len && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
         tmp[--len] = '\0';
     }
 
-    for (char* p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+    for (char* p = tmp + min_len; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char sep = *p;
             *p = '\0';
             if (csilk_wal_mkdir2(tmp) < 0 && errno != EEXIST) {
                 free(tmp);
                 return -1;
             }
-            *p = '/';
+            *p = sep;
         }
     }
 
@@ -353,7 +363,7 @@ _csilk_raft_wal_write_atomic(const char* path, const void* data, size_t len)
     }
     snprintf(tmp_path, tmp_cap, "%s.tmp", path);
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | CSILK_WAL_O_BINARY, 0644);
     if (fd < 0) {
         free(tmp_path);
         return -1;
@@ -425,7 +435,7 @@ _csilk_raft_wal_open(_csilk_raft_wal_t* wal, const char* path)
     if (!wal || !path || path[0] == '\0') {
         return -1;
     }
-    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    int fd = open(path, O_RDWR | O_CREAT | CSILK_WAL_O_BINARY, 0644);
     if (fd < 0) {
         return -1;
     }
@@ -604,7 +614,7 @@ _csilk_raft_wal_scan_path(const char* path, _csilk_raft_wal_scan_cb_t cb, void* 
     if (!path || !cb) {
         return -1;
     }
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | CSILK_WAL_O_BINARY);
     if (fd < 0) {
         return -1;
     }
@@ -648,7 +658,7 @@ wal_async_thread_fn(void* arg)
             _csilk_raft_wal_async_task_t* next = task->next;
 
             if (task->path) {
-                int fd = open(task->path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+                int fd = open(task->path, O_WRONLY | O_APPEND | O_CREAT | CSILK_WAL_O_BINARY, 0644);
                 if (fd >= 0) {
                     if (task->len > 0 && task->buf) {
                         (void)_csilk_raft_wal_write_all(fd, task->buf, task->len);

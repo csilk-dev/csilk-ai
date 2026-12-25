@@ -21,14 +21,24 @@
 #define CSILK_RAFT_WAL_PORT_H
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/types.h>
+
+#ifdef O_BINARY
+#define CSILK_WAL_O_BINARY O_BINARY
+#else
+#define CSILK_WAL_O_BINARY 0
+#endif
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
 
 /* ── Windows / UCRT (MinGW & MSVC): emulate the missing primitives ───── */
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <direct.h>
 #include <io.h>
 #include <windows.h>

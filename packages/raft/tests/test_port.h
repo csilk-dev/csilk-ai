@@ -29,6 +29,11 @@
 #include <string.h>
 
 #if CSILK_TEST_WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
 #  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
@@ -37,6 +42,7 @@
 #  include <sys/types.h>
 #  include <sys/stat.h>
 #else
+#  include <dirent.h>
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <signal.h>
@@ -65,6 +71,7 @@
 static inline int
 csilk_test_spawn(const char* program, char* const argv[])
 {
+    (void)program;
     /* Build command line from argv */
     char cmdline[4096] = {0};
     size_t off = 0;
@@ -247,9 +254,15 @@ csilk_test_write(int fd, const void* buf, size_t count)
 }
 
 /* Standard file descriptor numbers */
+#ifndef STDIN_FILENO
 #define STDIN_FILENO  _fileno(stdin)
+#endif
+#ifndef STDOUT_FILENO
 #define STDOUT_FILENO _fileno(stdout)
+#endif
+#ifndef STDERR_FILENO
 #define STDERR_FILENO _fileno(stderr)
+#endif
 
 /* /dev/null equivalent */
 #define CSILK_TEST_DEV_NULL "NUL"
@@ -330,7 +343,9 @@ csilk_test_access(const char* path, int mode)
     return _access(path, mode);
 }
 
+#ifndef R_OK
 #define R_OK 4
+#endif
 
 #else /* POSIX */
 
@@ -341,6 +356,116 @@ static inline int csilk_test_rmdir(const char* path) { return rmdir(path); }
 static inline int csilk_test_access(const char* path, int mode) { return access(path, mode); }
 
 #endif /* CSILK_TEST_WIN32 */
+
+/**
+ * @brief Create a unique temporary directory under the platform temp dir.
+ */
+static inline char*
+csilk_test_mkdtemp_prefix(char* out, size_t cap, const char* prefix)
+{
+    if (!out || cap == 0 || !prefix) {
+        return NULL;
+    }
+#if CSILK_TEST_WIN32
+    char base[MAX_PATH];
+    DWORD n = GetTempPathA((DWORD)sizeof(base), base);
+    if (n == 0 || n >= sizeof(base)) {
+        snprintf(base, sizeof(base), ".");
+    }
+    size_t len = strlen(base);
+    size_t min_len = 1;
+    if (len >= 2 &&
+        ((base[0] >= 'A' && base[0] <= 'Z') || (base[0] >= 'a' && base[0] <= 'z')) &&
+        base[1] == ':') {
+        min_len = 2;
+    }
+    while (len > min_len && (base[len - 1] == '\\' || base[len - 1] == '/')) {
+        base[--len] = '\0';
+    }
+    int w = snprintf(out, cap, "%s\\%s_XXXXXX", base, prefix);
+#else
+    const char* tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) {
+        tmpdir = "/tmp";
+    }
+    char base[512];
+    int  bw = snprintf(base, sizeof(base), "%s", tmpdir);
+    if (bw < 0 || (size_t)bw >= sizeof(base)) {
+        return NULL;
+    }
+    size_t len = strlen(base);
+    while (len > 1 && base[len - 1] == '/') {
+        base[--len] = '\0';
+    }
+    int w = snprintf(out, cap, "%s/%s_XXXXXX", base, prefix);
+#endif
+    if (w < 0 || (size_t)w >= cap) {
+        return NULL;
+    }
+    return csilk_test_mkdtemp(out);
+}
+
+/**
+ * @brief Recursively remove a directory tree (best-effort test cleanup).
+ */
+static inline void
+csilk_test_rm_rf(const char* path)
+{
+    if (!path || !path[0]) {
+        return;
+    }
+#if CSILK_TEST_WIN32
+    char pattern[MAX_PATH * 2];
+    int  pw = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    if (pw < 0 || (size_t)pw >= sizeof(pattern)) {
+        return;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE           h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+                continue;
+            }
+            char child[MAX_PATH * 2];
+            int  cw = snprintf(child, sizeof(child), "%s\\%s", path, fd.cFileName);
+            if (cw < 0 || (size_t)cw >= sizeof(child)) {
+                continue;
+            }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                csilk_test_rm_rf(child);
+            } else {
+                DeleteFileA(child);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(path);
+#else
+    DIR* d = opendir(path);
+    if (d) {
+        struct dirent* ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            char child[1024];
+            int  cw = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+            if (cw < 0 || (size_t)cw >= sizeof(child)) {
+                continue;
+            }
+            struct stat st;
+            if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+                csilk_test_rm_rf(child);
+            } else {
+                unlink(child);
+            }
+        }
+        closedir(d);
+    }
+    rmdir(path);
+#endif
+}
 
 /* ── Sleep functions ──────────────────────────────────────────────────── */
 

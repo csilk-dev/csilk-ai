@@ -45,7 +45,7 @@ csilk_raft_poll_one(int fd, int timeout_ms)
     fd_set         rf;
     struct timeval tv;
     FD_ZERO(&rf);
-    FD_SET(fd, &rf);
+    FD_SET((SOCKET)fd, &rf);
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     return select((int)fd + 1, &rf, NULL, NULL, &tv);

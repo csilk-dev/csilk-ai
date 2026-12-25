@@ -139,7 +139,7 @@ raft_load_meta_disk(csilk_raft_node_t* node)
         return 0;
     }
 
-    int fd = open(node->meta_path, O_RDONLY);
+    int fd = open(node->meta_path, O_RDONLY | CSILK_WAL_O_BINARY);
     if (fd < 0) {
         if (errno == ENOENT) {
             return 0;
@@ -529,7 +529,7 @@ _raft_wal_compact_prefix_locked(csilk_raft_node_t* node,
         }
         snprintf(tmp_path, tmp_cap, "%s.tmp", node->wal_path);
 
-        int tmp_fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        int tmp_fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC | CSILK_WAL_O_BINARY, 0644);
         if (tmp_fd < 0) {
             free(tmp_path);
             free(new_offsets);
@@ -567,13 +567,13 @@ _raft_wal_compact_prefix_locked(csilk_raft_node_t* node,
             unlink(tmp_path);
             free(tmp_path);
             free(new_offsets);
-            node->wal_store.fd = open(node->wal_path, O_RDWR | O_CREAT, 0644);
+            node->wal_store.fd = open(node->wal_path, O_RDWR | O_CREAT | CSILK_WAL_O_BINARY, 0644);
             return -1;
         }
         (void)_csilk_raft_wal_fsync_dir(node->wal_path);
         free(tmp_path);
 
-        node->wal_store.fd = open(node->wal_path, O_RDWR | O_CREAT, 0644);
+        node->wal_store.fd = open(node->wal_path, O_RDWR | O_CREAT | CSILK_WAL_O_BINARY, 0644);
         int fd_ok =
             (node->wal_store.fd >= 0 && lseek(node->wal_store.fd, (off_t)offset, SEEK_SET) >= 0);
 
