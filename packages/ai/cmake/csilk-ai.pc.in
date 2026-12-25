@@ -9,5 +9,5 @@ Version: @PROJECT_VERSION@
 Requires: csilk-http csilk-runtime csilk-base
 Requires.private: cmodel libcurl
 Libs: -L${libdir} -lcsilk_ai
-Libs.private: -lcmodel -lcurl -lm -ldl
+Libs.private: -lcmodel -lcurl -lpthread -lm -ldl
 Cflags: -I${includedir}

@@ -51,6 +51,12 @@ set(CSILK_AI_SOURCES
     src/tool_registry.c
 )
 
+if(MSVC)
+  set(_csilk_ai_warn /W4)
+else()
+  set(_csilk_ai_warn -Wall -Wextra)
+endif()
+
 add_library(csilk_ai STATIC ${CSILK_AI_SOURCES})
 add_library(csilk_ai::ai ALIAS csilk_ai)
 set_target_properties(csilk_ai PROPERTIES
@@ -58,7 +64,7 @@ set_target_properties(csilk_ai PROPERTIES
     EXPORT_NAME ai
 )
 target_compile_features(csilk_ai PUBLIC c_std_23)
-target_compile_options(csilk_ai PRIVATE -Wall -Wextra)
+target_compile_options(csilk_ai PRIVATE ${_csilk_ai_warn})
 target_include_directories(csilk_ai PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -71,6 +77,7 @@ target_link_libraries(csilk_ai
     csilk::runtime
     csilk::base
     CURL::libcurl
+    Threads::Threads
     PRIVATE
     $<BUILD_INTERFACE:${_csilk_ai_cmodel_build_target}>
     $<INSTALL_INTERFACE:${_csilk_ai_cmodel_install_target}>
@@ -90,7 +97,7 @@ if(CSILK_BUILD_SHARED)
       EXPORT_NAME ai_shared
   )
   target_compile_features(csilk_ai_shared PUBLIC c_std_23)
-  target_compile_options(csilk_ai_shared PRIVATE -Wall -Wextra)
+  target_compile_options(csilk_ai_shared PRIVATE ${_csilk_ai_warn})
   target_include_directories(csilk_ai_shared PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -103,11 +110,17 @@ if(CSILK_BUILD_SHARED)
       csilk::runtime
       csilk::base
       CURL::libcurl
+      Threads::Threads
       PRIVATE
       $<BUILD_INTERFACE:${_csilk_ai_cmodel_build_target}>
   )
   if(UNIX)
     target_link_libraries(csilk_ai_shared PUBLIC m ${CMAKE_DL_LIBS})
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    # Keep statically embedded cmodel internal symbols out of libcsilk_ai.so's
+    # dynamic symbol table.
+    target_link_options(csilk_ai_shared PRIVATE -Wl,--exclude-libs,ALL)
   endif()
   list(APPEND _install_targets csilk_ai_shared)
 endif()
@@ -116,6 +129,7 @@ install(TARGETS ${_install_targets}
     EXPORT csilk_ai-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT csilk_ai-targets

@@ -3,6 +3,7 @@
 include(CMakeFindDependencyMacro)
 find_dependency(csilk)
 find_dependency(CURL)
+find_dependency(Threads)
 find_dependency(cmodel)
 
 if(TARGET cmodel::cmodel_static AND NOT TARGET cmodel::cmodel)
