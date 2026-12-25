@@ -28,7 +28,7 @@ set_target_properties(csilk_mcp PROPERTIES
     EXPORT_NAME mcp
 )
 target_compile_features(csilk_mcp PUBLIC c_std_23)
-target_compile_options(csilk_mcp PRIVATE -Wall -Wextra)
+target_compile_options(csilk_mcp PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
 target_include_directories(csilk_mcp PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -57,7 +57,7 @@ if(CSILK_BUILD_SHARED)
       EXPORT_NAME mcp_shared
   )
   target_compile_features(csilk_mcp_shared PUBLIC c_std_23)
-  target_compile_options(csilk_mcp_shared PRIVATE -Wall -Wextra)
+  target_compile_options(csilk_mcp_shared PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
   target_include_directories(csilk_mcp_shared PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -81,6 +81,7 @@ install(TARGETS ${_install_targets}
     EXPORT csilk_mcp-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT csilk_mcp-targets
@@ -120,7 +121,7 @@ if(CSILK_BUILD_TESTS)
       test_mcp_sse_ext)
     add_executable(${_t} tests/${_t}.c)
     target_compile_features(${_t} PRIVATE c_std_23)
-    target_compile_options(${_t} PRIVATE -Wall -Wextra -UNDEBUG)
+    target_compile_options(${_t} PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra;-UNDEBUG>)
     target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(${_t} PRIVATE csilk_mcp::mcp)
     add_test(NAME ${_t} COMMAND ${_t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -131,10 +132,22 @@ if(CSILK_BUILD_TESTS)
 endif()
 
 if(CSILK_BUILD_FUZZERS AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-  add_executable(fuzz_mcp fuzz/fuzz_mcp.c)
+  add_executable(fuzz_mcp fuzz/fuzz_mcp.c ${CSILK_MCP_SOURCES})
   target_compile_features(fuzz_mcp PRIVATE c_std_23)
-  target_compile_options(fuzz_mcp PRIVATE -fsanitize=fuzzer)
-  target_link_options(fuzz_mcp PRIVATE -fsanitize=fuzzer)
-  target_include_directories(fuzz_mcp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(fuzz_mcp PRIVATE csilk_mcp::mcp)
+  target_compile_options(fuzz_mcp PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+  target_link_options(fuzz_mcp PRIVATE -fsanitize=fuzzer,address,undefined)
+  target_include_directories(fuzz_mcp PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_link_libraries(fuzz_mcp PRIVATE
+      csilk::app
+      csilk::http
+      csilk::runtime
+      csilk::base
+      csilk_ai::ai
+      csilk_workflow::workflow
+      CURL::libcurl
+      Threads::Threads
+  )
 endif()

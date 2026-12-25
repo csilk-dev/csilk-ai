@@ -28,7 +28,7 @@ set_target_properties(csilk_raft PROPERTIES
     EXPORT_NAME raft
 )
 target_compile_features(csilk_raft PUBLIC c_std_23)
-target_compile_options(csilk_raft PRIVATE -Wall -Wextra)
+target_compile_options(csilk_raft PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
 target_include_directories(csilk_raft PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -54,7 +54,7 @@ if(CSILK_BUILD_SHARED)
       EXPORT_NAME raft_shared
   )
   target_compile_features(csilk_raft_shared PUBLIC c_std_23)
-  target_compile_options(csilk_raft_shared PRIVATE -Wall -Wextra)
+  target_compile_options(csilk_raft_shared PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra>)
   target_include_directories(csilk_raft_shared PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -75,6 +75,7 @@ install(TARGETS ${_install_targets}
     EXPORT csilk_raft-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT csilk_raft-targets
@@ -114,7 +115,7 @@ if(CSILK_BUILD_TESTS)
       test_raft_membership)
     add_executable(${_t} tests/${_t}.c)
     target_compile_features(${_t} PRIVATE c_std_23)
-    target_compile_options(${_t} PRIVATE -Wall -Wextra -UNDEBUG)
+    target_compile_options(${_t} PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall;-Wextra;-UNDEBUG>)
     target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(${_t} PRIVATE csilk_raft::raft)
     add_test(NAME ${_t} COMMAND ${_t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -123,10 +124,19 @@ if(CSILK_BUILD_TESTS)
 endif()
 
 if(CSILK_BUILD_FUZZERS AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-  add_executable(fuzz_raft_rpc fuzz/fuzz_raft_rpc.c)
+  add_executable(fuzz_raft_rpc fuzz/fuzz_raft_rpc.c ${CSILK_RAFT_SOURCES})
   target_compile_features(fuzz_raft_rpc PRIVATE c_std_23)
-  target_compile_options(fuzz_raft_rpc PRIVATE -fsanitize=fuzzer)
-  target_link_options(fuzz_raft_rpc PRIVATE -fsanitize=fuzzer)
-  target_include_directories(fuzz_raft_rpc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(fuzz_raft_rpc PRIVATE csilk_raft::raft)
+  target_compile_options(fuzz_raft_rpc PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+  target_link_options(fuzz_raft_rpc PRIVATE -fsanitize=fuzzer,address,undefined)
+  target_include_directories(fuzz_raft_rpc PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_link_libraries(fuzz_raft_rpc PRIVATE csilk::runtime csilk::base Threads::Threads)
+  if(UNIX)
+    target_link_libraries(fuzz_raft_rpc PRIVATE m)
+  endif()
+  if(WIN32)
+    target_link_libraries(fuzz_raft_rpc PRIVATE ws2_32)
+  endif()
 endif()
