@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: v2.0.1
+          ref: v2.0.3
           path: _csilk
       - name: Build & install csilk prefix
         run: |
@@ -40,8 +40,8 @@ jobs:
       - name: Package
         run: |
           tar -C /tmp/rel-prefix -czf csilk-ai-${{ github.ref_name }}-linux-x86_64.tar.gz \
-            lib include
-          echo "sha256: $(sha256sum csilk-ai-${{ github.ref_name }}-linux-x86_64.tar.gz | cut -d' ' -f1)" >> csilk-ai-${{ github.ref_name }}-linux-x86_64.SHA256SUMS
+            lib include share
+          sha256sum csilk-ai-${{ github.ref_name }}-linux-x86_64.tar.gz > csilk-ai-${{ github.ref_name }}-linux-x86_64.SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: csilk-ai-${{ github.ref_name }}-linux-x86_64
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: v2.0.1
+          ref: v2.0.3
           path: _csilk
       - name: Build & install csilk prefix
         run: |
@@ -76,8 +76,8 @@ jobs:
         run: bash ./scripts/build_all.sh /tmp/rel-prefix
       - name: Package
         run: |
-          tar -C /tmp/rel-prefix -czf csilk-ai-${{ github.ref_name }}-darwin-arm64.tar.gz lib include
-          shasum -a 256 csilk-ai-${{ github.ref_name }}-darwin-arm64.tar.gz >> csilk-ai-${{ github.ref_name }}-darwin-arm64.SHA256SUMS
+          tar -C /tmp/rel-prefix -czf csilk-ai-${{ github.ref_name }}-darwin-arm64.tar.gz lib include share
+          shasum -a 256 csilk-ai-${{ github.ref_name }}-darwin-arm64.tar.gz > csilk-ai-${{ github.ref_name }}-darwin-arm64.SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: csilk-ai-${{ github.ref_name }}-darwin-arm64
@@ -114,7 +114,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: csilk-dev/csilk
-          ref: v2.0.1
+          ref: v2.0.3
           path: _csilk
       - name: Build & install csilk prefix
         run: |
@@ -133,11 +133,15 @@ jobs:
             cmake --install build-$pkg --prefix /tmp/rel-prefix
           done
       - name: Package
-        run: tar -czf "csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.tar.gz" -C /tmp/rel-prefix lib include
+        run: |
+          tar -czf "csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.tar.gz" -C /tmp/rel-prefix lib include share
+          sha256sum "csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.tar.gz" > "csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.SHA256SUMS"
       - uses: actions/upload-artifact@v4
         with:
           name: csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64
-          path: csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.tar.gz
+          path: |
+            csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.tar.gz
+            csilk-ai-${{ github.ref_name }}-windows-ucrt-x86_64.SHA256SUMS
 
   publish:
     name: Publish GitHub Release
@@ -154,4 +158,4 @@ jobs:
             --title "csilk-ai ${{ github.ref_name }}" \
             --generate-notes \
             --target "${GITHUB_SHA}" \
-            artifacts/**/*.tar.gz
+            artifacts/**/*.tar.gz artifacts/**/*.SHA256SUMS
