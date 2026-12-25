@@ -1,10 +1,11 @@
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <csilk/core/sys_io.h>
 
+#include "test_port.h"
 #include "csilk/workflow/workflow.h"
 
 static int g_attempts = 0;
@@ -68,17 +69,17 @@ test_workflow_automatic_retries()
     printf("test_workflow_automatic_retries: PASS\n");
 }
 
-static int g_timeout_retry_attempts = 0;
-static int g_timeout_retry_done = 0;
+static _Atomic int g_timeout_retry_attempts = 0;
+static int         g_timeout_retry_done = 0;
 
 static csilk_data_t*
 timeout_then_succeed_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
 {
     (void)input;
     (void)user_data;
-    g_timeout_retry_attempts++;
-    if (g_timeout_retry_attempts == 1) {
-        usleep(120000); /* exceed 40ms timeout on attempt 1 */
+    int attempt = atomic_fetch_add(&g_timeout_retry_attempts, 1) + 1;
+    if (attempt == 1) {
+        csilk_test_usleep(200000); /* exceed 80ms timeout on attempt 1 */
         return csilk_wf_data_new(ctx, "text", csilk_wf_strdup(ctx, "too_late"));
     }
     return csilk_wf_data_new(ctx, "text", csilk_wf_strdup(ctx, "recovered"));
@@ -96,12 +97,12 @@ static void
 test_workflow_timeout_then_retry(void)
 {
     printf("Testing timeout reset on retry...\n");
-    g_timeout_retry_attempts = 0;
+    atomic_store(&g_timeout_retry_attempts, 0);
     g_timeout_retry_done = 0;
 
     csilk_wf_t*      wf = csilk_wf_new("timeout_retry_wf");
     csilk_wf_node_t* n1 = csilk_wf_add(wf, "flakey_to", timeout_then_succeed_handler, nullptr);
-    csilk_wf_node_set_timeout(n1, 40);
+    csilk_wf_node_set_timeout(n1, 80);
     csilk_wf_node_set_retry(n1, 2, 20);
     csilk_wf_node_set_entry(n1, 1);
 
@@ -112,7 +113,7 @@ test_workflow_timeout_then_retry(void)
             break;
         }
     }
-    assert(g_timeout_retry_attempts == 2);
+    assert(atomic_load(&g_timeout_retry_attempts) == 2);
     assert(g_timeout_retry_done == 1);
     csilk_wf_free(wf);
     printf("test_workflow_timeout_then_retry: PASS\n");
