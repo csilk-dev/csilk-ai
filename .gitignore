@@ -8,6 +8,7 @@ build*/
 *.dylib
 compile_commands.json
 .DS_Store
+.serena/
 
 # workflow persistence-test WAL directories (runtime artifacts of ctest)
 packages/workflow/test_wals/
