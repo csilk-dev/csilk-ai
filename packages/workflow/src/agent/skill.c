@@ -7,6 +7,7 @@
  */
 
 #include "skill_internal.h"
+#include "../workflow_internal.h"
 #include "csilk/core/json/json.h"
 #include "csilk/core/sync.h"
 #include "csilk/core/sys_io.h"
@@ -141,6 +142,28 @@ csilk_ai_skill_new(const csilk_skill_meta_t* meta,
 
 static void unregister_skill_by_ptr(csilk_ai_skill_t* sk);
 
+static void
+unregister_skills_for_wf(csilk_wf_t* wf)
+{
+    if (!wf) {
+        return;
+    }
+    ensure_skill_registry();
+    csilk_mutex_lock(&g_skill_mutex);
+    size_t cur = 0;
+    for (size_t i = 0; i < g_skill_reg_count; i++) {
+        if (g_skill_regs[i].wf == wf) {
+            continue;
+        }
+        if (cur != i) {
+            g_skill_regs[cur] = g_skill_regs[i];
+        }
+        cur++;
+    }
+    g_skill_reg_count = cur;
+    csilk_mutex_unlock(&g_skill_mutex);
+}
+
 void
 csilk_ai_skill_free(csilk_ai_skill_t* sk)
 {
@@ -149,6 +172,9 @@ csilk_ai_skill_free(csilk_ai_skill_t* sk)
     }
     unregister_skill_by_ptr(sk);
     csilk_ai_skill_worker_unregister(sk);
+    while (atomic_load(&sk->active_refs) > 0) {
+        csilk_thread_yield();
+    }
     /* exec_cfg strings are strdup'd copies owned by the skill. */
     free(sk->exec_cfg.root);
     free(sk->exec_cfg.env);
@@ -228,66 +254,40 @@ csilk_ai_skill_load(csilk_ai_skill_t*   sk,
  * @brief Build a JSON result `{"skill":..,"content":..}` with @p content
  *        escaped so embedded newlines/quotes stay valid JSON.
  */
+static char*
+skill_json_error(const char* msg)
+{
+    csilk_json_t* obj = csilk_json_object();
+    if (!obj) {
+        return strdup("{\"error\":\"oom\"}");
+    }
+    if (!csilk_json_add_string(obj, "error", msg ? msg : "error")) {
+        csilk_json_free(obj);
+        return strdup("{\"error\":\"oom\"}");
+    }
+    char* out = csilk_json_serialize(obj, NULL);
+    csilk_json_free(obj);
+    return out ? out : strdup("{\"error\":\"oom\"}");
+}
+
 CSILK_INTERNAL char*
 _csilk_skill_json_escape_result(const char* skill_name, const char* content)
 {
     if (!content) {
         return NULL;
     }
-    /* Worst case: every char doubles (escaping). */
-    size_t need = strlen(content) * 2 + strlen(skill_name) + 32;
-    char*  buf = malloc(need);
-    if (!buf) {
+    csilk_json_t* obj = csilk_json_object();
+    if (!obj) {
         return NULL;
     }
-    size_t written = (size_t)snprintf(
-        buf, need, "{\"skill\":\"%s\",\"content\":\"", skill_name ? skill_name : "");
-    char*  p = buf + written;
-    size_t cap = need - written;
-    for (const char* q = content; *q; q++) {
-        char        c = *q;
-        const char* rep = NULL;
-        switch (c) {
-        case '"':
-            rep = "\\\"";
-            break;
-        case '\\':
-            rep = "\\\\";
-            break;
-        case '\n':
-            rep = "\\n";
-            break;
-        case '\r':
-            rep = "\\r";
-            break;
-        case '\t':
-            rep = "\\t";
-            break;
-        default:
-            break;
-        }
-        if (rep) {
-            size_t rl = strlen(rep);
-            if (cap > rl) {
-                memcpy(p, rep, rl);
-                p += rl;
-                cap -= rl;
-            }
-        } else {
-            if (cap > 1) {
-                *p++ = c;
-                cap--;
-            }
-        }
+    if (!csilk_json_add_string(obj, "skill", skill_name ? skill_name : "") ||
+        !csilk_json_add_string(obj, "content", content)) {
+        csilk_json_free(obj);
+        return NULL;
     }
-    if (cap > 2) {
-        *p++ = '"';
-        *p++ = '}';
-        *p = 0;
-    } else {
-        *p = 0;
-    }
-    return buf;
+    char* out = csilk_json_serialize(obj, NULL);
+    csilk_json_free(obj);
+    return out;
 }
 
 /**
@@ -326,15 +326,23 @@ _use_skill_resolve(csilk_wf_t* wf, const char* args_json)
         if (g_skill_regs[i].wf == wf && g_skill_regs[i].sk &&
             strcmp(g_skill_regs[i].sk->meta.name, name) == 0) {
             target = g_skill_regs[i].sk;
+            atomic_fetch_add(&target->active_refs, 1);
             break;
         }
     }
     csilk_mutex_unlock(&g_skill_mutex);
 
     if (!target) {
-        char buf[512];
-        snprintf(buf, sizeof(buf), "{\"error\":\"skill not found: %s\"}", name);
-        char* r = strdup(buf);
+        size_t ecap = strlen(name) + 32;
+        char*  emsg = malloc(ecap);
+        char*  r = NULL;
+        if (emsg) {
+            snprintf(emsg, ecap, "skill not found: %s", name);
+            r = skill_json_error(emsg);
+            free(emsg);
+        } else {
+            r = skill_json_error("skill not found");
+        }
         free(name);
         free(resource);
         return r;
@@ -344,16 +352,21 @@ _use_skill_resolve(csilk_wf_t* wf, const char* args_json)
     char*               content = NULL;
     int                 load_rc = csilk_ai_skill_load(target, level, resource, &content);
     if (load_rc != 0 || !content) {
-        size_t bcap = strlen(target->meta.name) + strlen(resource ? resource : "instructions") + 64;
-        char*  bufd = malloc(bcap);
-        if (bufd) {
-            snprintf(bufd,
+        size_t bcap = strlen(target->meta.name) + strlen(resource ? resource : "instructions") + 32;
+        char*  emsg = malloc(bcap);
+        char*  r = NULL;
+        if (emsg) {
+            snprintf(emsg,
                      bcap,
-                     "{\"error\":\"load failed: %s/%s\"}",
+                     "load failed: %s/%s",
                      target->meta.name,
                      resource ? resource : "instructions");
+            r = skill_json_error(emsg);
+            free(emsg);
+        } else {
+            r = skill_json_error("load failed");
         }
-        char* r = bufd ? bufd : strdup("{\"error\":\"load failed\"}");
+        atomic_fetch_sub(&target->active_refs, 1);
         free(content);
         free(name);
         free(resource);
@@ -361,6 +374,7 @@ _use_skill_resolve(csilk_wf_t* wf, const char* args_json)
     }
 
     char* result = _csilk_skill_json_escape_result(target->meta.name, content);
+    atomic_fetch_sub(&target->active_refs, 1);
     free(content);
     free(name);
     free(resource);
@@ -407,47 +421,73 @@ skill_discovery_cb(csilk_wf_t*                  wf,
     size_t pos = 0;
     pos += (size_t)snprintf(desc + pos, sizeof(desc) - pos, "Available Agent Skills: ");
 
-    int found = 0;
+    int                        found = 0;
+    csilk_wf_tool_discovery_fn prev_fn = NULL;
+    void*                      prev_ud = NULL;
     csilk_mutex_lock(&g_skill_mutex);
-    for (size_t i = 0; i < g_skill_reg_count && pos + 1 < sizeof(desc); i++) {
-        if (g_skill_regs[i].wf != wf || !g_skill_regs[i].sk) {
+    for (size_t i = 0; i < g_skill_reg_count; i++) {
+        if (g_skill_regs[i].wf != wf) {
             continue;
         }
-        pos += (size_t)snprintf(desc + pos,
-                                sizeof(desc) - pos,
-                                "%s%s",
-                                found ? ", " : "",
-                                g_skill_regs[i].sk->meta.name);
-        found++;
+        if (!prev_fn && g_skill_regs[i].prev_discovery) {
+            prev_fn = g_skill_regs[i].prev_discovery;
+            prev_ud = g_skill_regs[i].prev_user_data;
+        }
+        if (g_skill_regs[i].sk && pos + 1 < sizeof(desc)) {
+            pos += (size_t)snprintf(desc + pos,
+                                    sizeof(desc) - pos,
+                                    "%s%s",
+                                    found ? ", " : "",
+                                    g_skill_regs[i].sk->meta.name);
+            found++;
+        }
     }
     csilk_mutex_unlock(&g_skill_mutex);
 
+    csilk_wf_tool_entry_t* prev_tools = NULL;
+    size_t                 prev_count = 0;
+    if (prev_fn) {
+        (void)prev_fn(wf, static_tools, static_count, &prev_tools, &prev_count, prev_ud);
+    }
+
     if (found == 0) {
-        *discovered_out = NULL;
-        *discovered_count_out = 0;
+        *discovered_out = prev_tools;
+        *discovered_count_out = prev_count;
         return 0;
     }
 
-    csilk_wf_tool_entry_t* out = calloc(1, sizeof(csilk_wf_tool_entry_t));
+    size_t                 total = prev_count + 1;
+    csilk_wf_tool_entry_t* out = calloc(total, sizeof(csilk_wf_tool_entry_t));
     if (!out) {
+        for (size_t i = 0; i < prev_count; i++) {
+            free(prev_tools[i].name);
+            free(prev_tools[i].description);
+            free(prev_tools[i].parameters_json);
+        }
+        free(prev_tools);
         *discovered_out = NULL;
         *discovered_count_out = 0;
         return -1;
     }
 
-    out[0].name = strdup("use_skill");
-    out[0].description = strdup(desc);
+    if (prev_tools && prev_count > 0) {
+        memcpy(out, prev_tools, sizeof(csilk_wf_tool_entry_t) * prev_count);
+    }
+    free(prev_tools);
+
+    out[prev_count].name = strdup("use_skill");
+    out[prev_count].description = strdup(desc);
     char schema[512];
     snprintf(schema,
              sizeof(schema),
              "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\","
              "\"description\":\"the skill name\"}},\"required\":[\"name\"]}");
-    out[0].parameters_json = strdup(schema);
-    out[0].fn = use_skill_trigger_fn;
-    out[0].user_data = wf;
+    out[prev_count].parameters_json = strdup(schema);
+    out[prev_count].fn = use_skill_trigger_fn;
+    out[prev_count].user_data = wf;
 
     *discovered_out = out;
-    *discovered_count_out = 1;
+    *discovered_count_out = total;
     return 0;
 }
 
@@ -461,6 +501,18 @@ csilk_ai_skill_register(csilk_wf_t* wf, csilk_ai_skill_t* sk)
         return -1;
     }
 
+    csilk_wf_tool_discovery_fn prev_fn = NULL;
+    void*                      prev_ud = NULL;
+    csilk_mutex_lock(&wf->monitor_mutex);
+    if (wf->tool_discovery != skill_discovery_cb) {
+        prev_fn = wf->tool_discovery;
+        prev_ud = wf->tool_discovery_user_data;
+        wf->tool_discovery = skill_discovery_cb;
+        wf->tool_discovery_user_data = wf;
+    }
+    wf->skill_unregister_fn = unregister_skills_for_wf;
+    csilk_mutex_unlock(&wf->monitor_mutex);
+
     csilk_mutex_lock(&g_skill_mutex);
     if (g_skill_reg_count >= SKILL_MAX_WF_ENTRIES) {
         csilk_mutex_unlock(&g_skill_mutex);
@@ -469,11 +521,10 @@ csilk_ai_skill_register(csilk_wf_t* wf, csilk_ai_skill_t* sk)
     skill_wf_entry_t* e = &g_skill_regs[g_skill_reg_count];
     e->sk = sk;
     e->wf = wf;
-    e->prev_discovery = NULL;
-    e->prev_user_data = NULL;
+    e->prev_discovery = prev_fn;
+    e->prev_user_data = prev_ud;
     g_skill_reg_count++;
     csilk_mutex_unlock(&g_skill_mutex);
 
-    csilk_wf_set_tool_discovery(wf, skill_discovery_cb, wf);
     return 0;
 }

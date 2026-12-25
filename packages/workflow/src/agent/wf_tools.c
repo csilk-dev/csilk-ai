@@ -24,6 +24,7 @@ typedef struct {
     char*                filepath;
     bool                 owns_plugin;
     char                 entry_func[64];
+    csilk_mutex_t        load_mutex;
 } csilk_wf_wasm_plugin_node_data_t;
 
 static void
@@ -40,6 +41,7 @@ wf_wasm_node_data_free(void* ptr)
             ops->free_plugin(nd->plugin);
         }
     }
+    csilk_mutex_destroy(&nd->load_mutex);
     free(nd->filepath);
     free(nd);
 }
@@ -56,17 +58,20 @@ csilk_wasm_plugin_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* u
         return NULL;
     }
     csilk_wf_wasm_plugin_node_data_t* nd = (csilk_wf_wasm_plugin_node_data_t*)user_data;
+    csilk_mutex_lock(&nd->load_mutex);
     if (!nd->plugin && nd->filepath) {
         nd->plugin =
             ops->load_file ? (csilk_wasm_plugin_t*)ops->load_file(nd->filepath, NULL) : NULL;
         nd->owns_plugin = (nd->plugin != NULL);
     }
-    if (!nd->plugin) {
+    csilk_wasm_plugin_t* plugin = nd->plugin;
+    csilk_mutex_unlock(&nd->load_mutex);
+    if (!plugin) {
         return NULL;
     }
     const char* json_input = (input && input->value) ? (const char*)input->value : "{}";
     char        err_buf[128] = {0};
-    char* output = ops->exec(nd->plugin, nd->entry_func, json_input, err_buf, sizeof(err_buf));
+    char*       output = ops->exec(plugin, nd->entry_func, json_input, err_buf, sizeof(err_buf));
     csilk_data_t* res_data = NULL;
     if (output) {
         res_data = csilk_wf_alloc(ctx, sizeof(csilk_data_t));
@@ -107,6 +112,7 @@ csilk_wf_add_wasm_node(csilk_wf_t* wf, const char* node_id, const char* wasm_fil
         return -1;
     }
     snprintf(nd->entry_func, sizeof(nd->entry_func), "run");
+    csilk_mutex_init(&nd->load_mutex);
 
     csilk_wf_node_t* node = csilk_wf_add(wf, node_id, csilk_wasm_plugin_node_handler, nd);
     if (!node) {
@@ -138,9 +144,11 @@ csilk_wf_add_wasm_plugin_node(csilk_wf_t*          wf,
     }
     nd->plugin = plugin;
     snprintf(nd->entry_func, sizeof(nd->entry_func), "%s", entry_func);
+    csilk_mutex_init(&nd->load_mutex);
 
     csilk_wf_node_t* node = csilk_wf_add(wf, node_id, csilk_wasm_plugin_node_handler, nd);
     if (!node) {
+        csilk_mutex_destroy(&nd->load_mutex);
         free(nd);
         return -1;
     }

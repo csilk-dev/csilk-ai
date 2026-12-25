@@ -110,6 +110,8 @@ struct csilk_wf_s {
     /* Callback set by csilk_wf_enable_distributed() to unregister on free without
      * coupling wf_graph.c directly to wf_distributed.c. */
     void (*dist_unregister_fn)(csilk_wf_t* wf);
+    /* Callback set by csilk_ai_skill_register() to unregister skills on free. */
+    void (*skill_unregister_fn)(csilk_wf_t* wf);
     /* Number of after_worker_cb completion blocks in flight on the loop
      * thread. csilk_wf_free() waits for this to reach 0 before destroying
      * the workflow, otherwise a completion triggered by a user callback

@@ -236,6 +236,9 @@ csilk_wf_free(csilk_wf_t* wf)
     if (wf->dist_unregister_fn) {
         wf->dist_unregister_fn(wf);
     }
+    if (wf->skill_unregister_fn) {
+        wf->skill_unregister_fn(wf);
+    }
     atomic_store(&wf->destroying, 1);
     /* Wait for any worker_cb still running on the thread pool: it accesses
      * wf->monitor_mutex and node data, so destroying the workflow here

@@ -62,21 +62,33 @@ csilk_wf_manager_free(csilk_wf_manager_t* mgr)
         return;
     }
 
-    csilk_mutex_lock(&mgr->mutex);
-    for (size_t i = 0; i < mgr->count; i++) {
-        csilk_mutex_lock(&mgr->entries[i].mutex);
-        if (mgr->entries[i].active_wf) {
-            csilk_wf_free(mgr->entries[i].active_wf);
-        }
-        csilk_mutex_unlock(&mgr->entries[i].mutex);
-        csilk_mutex_destroy(&mgr->entries[i].mutex);
-    }
-    csilk_mutex_unlock(&mgr->mutex);
-    csilk_mutex_destroy(&mgr->mutex);
+    /* Detach external hooks (e.g. Raft cluster SM) first so no callbacks
+     * enter this manager while its workflows and mutexes are torn down. */
     if (mgr->destroy_hook) {
         void (*hook)(csilk_wf_manager_t*) = mgr->destroy_hook;
         mgr->destroy_hook = NULL;
         hook(mgr);
+    }
+
+    csilk_wf_t* to_free[64];
+    size_t      free_count = 0;
+
+    csilk_mutex_lock(&mgr->mutex);
+    for (size_t i = 0; i < mgr->count; i++) {
+        csilk_mutex_lock(&mgr->entries[i].mutex);
+        if (mgr->entries[i].active_wf) {
+            to_free[free_count++] = mgr->entries[i].active_wf;
+            mgr->entries[i].active_wf = NULL;
+        }
+        csilk_mutex_unlock(&mgr->entries[i].mutex);
+        csilk_mutex_destroy(&mgr->entries[i].mutex);
+    }
+    mgr->count = 0;
+    csilk_mutex_unlock(&mgr->mutex);
+    csilk_mutex_destroy(&mgr->mutex);
+
+    for (size_t i = 0; i < free_count; i++) {
+        csilk_wf_free(to_free[i]);
     }
     free(mgr);
 }
@@ -178,12 +190,12 @@ csilk_wf_manager_reload(csilk_wf_manager_t* mgr, const char* name, csilk_wf_t* n
     target->active_wf = new_wf;
     target->version++;
     csilk_mutex_unlock(&target->mutex);
+    csilk_mutex_unlock(&mgr->mutex);
 
     if (old_wf) {
         csilk_wf_free(old_wf);
     }
 
-    csilk_mutex_unlock(&mgr->mutex);
     return 0;
 }
 

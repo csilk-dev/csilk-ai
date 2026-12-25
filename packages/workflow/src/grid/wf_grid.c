@@ -12,6 +12,7 @@
 #include "../workflow_internal.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,9 +44,16 @@ struct csilk_wf_grid_s {
     char                  peer_addrs[CSILK_WF_GRID_MAX_PEERS][128];
     size_t                peer_count;
     bool                  raft_synced;
+    _Atomic int           active_refs;
 };
 
 static wf_ptr_registry_t g_grid_reg = {0};
+
+static void
+grid_ref_inc(void* item)
+{
+    atomic_fetch_add(&((csilk_wf_grid_t*)item)->active_refs, 1);
+}
 
 static uint64_t
 _get_monotonic_ms(void)
@@ -216,8 +224,11 @@ csilk_wf_grid_free(csilk_wf_grid_t* grid)
         csilk_raft_set_topology_cb(grid->raft, NULL, NULL);
     }
 
-    /* Unregister from peer directory */
+    /* Unregister from peer directory and drain any in-flight stealers. */
     _wf_ptr_registry_remove(&g_grid_reg, grid);
+    while (atomic_load(&grid->active_refs) > 0) {
+        csilk_thread_yield();
+    }
 
     csilk_mutex_lock(&grid->mutex);
     for (size_t i = 0; i < CSILK_WF_GRID_DEQUE_CAP; i++) {
@@ -244,6 +255,17 @@ csilk_wf_grid_push_task(csilk_wf_grid_t* grid, const char* task_id, const char* 
         return -1; /* Queue full */
     }
 
+    char* payload_copy = NULL;
+    if (payload && len > 0) {
+        payload_copy = malloc(len + 1);
+        if (!payload_copy) {
+            csilk_mutex_unlock(&grid->mutex);
+            return -1;
+        }
+        memcpy(payload_copy, payload, len);
+        payload_copy[len] = '\0';
+    }
+
     csilk_wf_task_slice_t* slot = &grid->tasks[grid->tail];
     if (slot->payload) {
         free(slot->payload);
@@ -255,17 +277,8 @@ csilk_wf_grid_push_task(csilk_wf_grid_t* grid, const char* task_id, const char* 
     strncpy(slot->owner_node, grid->node_id, sizeof(slot->owner_node) - 1);
     slot->owner_node[sizeof(slot->owner_node) - 1] = '\0';
 
-    if (payload && len > 0) {
-        slot->payload = malloc(len + 1);
-        if (slot->payload) {
-            memcpy(slot->payload, payload, len);
-            slot->payload[len] = '\0';
-            slot->payload_len = len;
-        }
-    } else {
-        slot->payload = NULL;
-        slot->payload_len = 0;
-    }
+    slot->payload = payload_copy;
+    slot->payload_len = payload_copy ? len : 0;
 
     slot->lease_expire_ts = 0;
     slot->in_progress = false;
@@ -376,7 +389,7 @@ csilk_wf_grid_steal_and_execute(csilk_wf_grid_t* grid, char* out_task_id, size_t
 
     void*  snap_raw[CSILK_WF_PTR_REG_CAP];
     size_t snap_count =
-        _wf_ptr_registry_snapshot(&g_grid_reg, snap_raw, CSILK_WF_PTR_REG_CAP, NULL);
+        _wf_ptr_registry_snapshot(&g_grid_reg, snap_raw, CSILK_WF_PTR_REG_CAP, grid_ref_inc);
 
     csilk_wf_grid_t* richest_peer = NULL;
     size_t           max_tasks = 0;
@@ -392,11 +405,15 @@ csilk_wf_grid_steal_and_execute(csilk_wf_grid_t* grid, char* out_task_id, size_t
         }
     }
 
-    if (!richest_peer || max_tasks == 0) {
-        return -1; /* No tasks available across cluster */
+    int rc = -1;
+    if (richest_peer && max_tasks > 0) {
+        rc = csilk_wf_grid_steal_from_peer(grid, richest_peer, out_task_id, max_id_len);
     }
 
-    return csilk_wf_grid_steal_from_peer(grid, richest_peer, out_task_id, max_id_len);
+    for (size_t i = 0; i < snap_count; i++) {
+        atomic_fetch_sub(&((csilk_wf_grid_t*)snap_raw[i])->active_refs, 1);
+    }
+    return rc;
 }
 
 int

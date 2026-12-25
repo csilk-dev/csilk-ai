@@ -363,12 +363,46 @@ test_wf_cluster_snapshot_replay_idempotency(void)
     printf("test_wf_cluster_snapshot_replay_idempotency passed\n");
 }
 
+static void
+test_wf_cluster_large_dsl_and_destroy_order(void)
+{
+    csilk_wf_manager_t* mgr = csilk_wf_manager_new();
+    csilk_raft_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.node_id = 1;
+    cfg.cluster_size = 1;
+    csilk_raft_node_t* node = csilk_raft_node_new(&cfg);
+    assert(mgr != nullptr && node != nullptr);
+    assert(csilk_wf_cluster_bind_raft(mgr, node) == 0);
+    assert(csilk_raft_node_start(node) == 0);
+
+    /* Build a >1500-byte JSON DSL payload to verify no 1024B truncation. */
+    char pad[1400];
+    memset(pad, 'a', sizeof(pad) - 1);
+    pad[sizeof(pad) - 1] = '\0';
+    char dsl[2048];
+    snprintf(dsl,
+             sizeof(dsl),
+             "{\"name\":\"large_dsl_wf\",\"nodes\":[{\"id\":\"n1\",\"type\":\"ai_chat\","
+             "\"config\":{\"model\":\"gpt-4\",\"prompt\":\"%s\"}}]}",
+             pad);
+    assert(strlen(dsl) > 1400);
+    assert(csilk_wf_cluster_replicate_cmd_wait(node, 0x20, dsl, 1000) == 0);
+    assert(csilk_wf_manager_get(mgr, "large_dsl_wf") != nullptr);
+
+    /* Reverse destroy order: manager freed BEFORE raft node must not UAF. */
+    csilk_wf_manager_free(mgr);
+    csilk_raft_node_free(node);
+    printf("test_wf_cluster_large_dsl_and_destroy_order passed\n");
+}
+
 int
 main(void)
 {
     test_wf_cluster_state_machine();
     test_wf_cluster_kill_restart_wal_and_snapshot_recovery();
     test_wf_cluster_snapshot_replay_idempotency();
+    test_wf_cluster_large_dsl_and_destroy_order();
     test_wf_cluster_three_node_failover_replication();
     printf("All test_wf_cluster_sm tests passed successfully!\n");
     return 0;

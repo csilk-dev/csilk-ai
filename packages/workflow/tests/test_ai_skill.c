@@ -15,6 +15,7 @@ int main(void) {
 #include <unistd.h>
 
 #include "csilk/workflow/workflow.h"
+#include "workflow_internal.h"
 #include "csilk/core/json/json.h"
 #include "csilk/core/router.h"
 #include "csilk/core/server/server.h"
@@ -185,8 +186,82 @@ test_trigger_tool(void)
     assert(rerr && strstr(rerr, "not found"));
     free(rerr);
 
+    /* Skill name containing quotes must produce valid JSON (no injection). */
+    char* rinj = csilk_ai_skill_run_use_skill(wf, "{\"name\":\"bad\\\"name\"}");
+    assert(rinj != NULL);
+    csilk_json_t* jinj = csilk_json_parse(rinj);
+    assert(jinj && csilk_json_is_object(jinj) && csilk_json_get_string(jinj, "error") != NULL);
+    csilk_json_free(jinj);
+    free(rinj);
+
     csilk_ai_skill_free(sk);
     csilk_wf_free(wf);
+}
+
+static int g_chained_discovery_called = 0;
+
+static char*
+dummy_chained_tool(const char* args_json, void* user_data)
+{
+    (void)args_json;
+    (void)user_data;
+    return strdup("{}");
+}
+
+static int
+chained_prev_discovery(csilk_wf_t*                  wf,
+                       const csilk_wf_tool_entry_t* static_tools,
+                       size_t                       static_count,
+                       csilk_wf_tool_entry_t**      discovered_out,
+                       size_t*                      discovered_count_out,
+                       void*                        user_data)
+{
+    (void)wf;
+    (void)static_tools;
+    (void)static_count;
+    (void)user_data;
+    g_chained_discovery_called++;
+    csilk_wf_tool_entry_t* out = calloc(1, sizeof(csilk_wf_tool_entry_t));
+    out[0].name = strdup("prev_tool");
+    out[0].description = strdup("pre-existing");
+    out[0].parameters_json = strdup("{}");
+    out[0].fn = dummy_chained_tool;
+    *discovered_out = out;
+    *discovered_count_out = 1;
+    return 0;
+}
+
+static void
+test_skill_discovery_chaining(void)
+{
+    g_chained_discovery_called = 0;
+    csilk_wf_t* wf = csilk_wf_new("skill-chain-wf");
+    assert(wf != NULL);
+    csilk_wf_set_tool_discovery(wf, chained_prev_discovery, NULL);
+
+    csilk_skill_meta_t m = {.name = "chain-skill", .description = "Chain test."};
+    csilk_ai_skill_t*  sk = csilk_ai_skill_new(&m, CSILK_SKILL_LOCAL, test_skill_load, NULL);
+    assert(sk != NULL);
+    assert(csilk_ai_skill_register(wf, sk) == 0);
+
+    csilk_wf_tool_entry_t* disc = NULL;
+    size_t                 disc_count = 0;
+    assert(wf->tool_discovery != NULL);
+    assert(wf->tool_discovery(wf, NULL, 0, &disc, &disc_count, wf->tool_discovery_user_data) == 0);
+    assert(g_chained_discovery_called == 1);
+    assert(disc_count == 2 && disc != NULL);
+    assert(strcmp(disc[0].name, "prev_tool") == 0);
+    assert(strcmp(disc[1].name, "use_skill") == 0);
+    for (size_t i = 0; i < disc_count; i++) {
+        free(disc[i].name);
+        free(disc[i].description);
+        free(disc[i].parameters_json);
+    }
+    free(disc);
+
+    /* Freeing workflow before skill must safely unregister skill entries. */
+    csilk_wf_free(wf);
+    csilk_ai_skill_free(sk);
 }
 
 static int
@@ -797,6 +872,7 @@ main(void)
     test_lifecycle_and_load();
     test_discovery_injection();
     test_trigger_tool();
+    test_skill_discovery_chaining();
     test_remote_dispatch();
     test_local_exec();
     test_exec_cfg_lifecycle();

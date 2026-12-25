@@ -170,9 +170,9 @@ broadcast_monitor_event(csilk_wf_t* wf, const char* event, const char* node_id, 
     if (target_count > 0) {
         csilk_json_t* msg = csilk_json_object();
         char*         json = NULL;
-        if (msg && csilk_json_add_string(msg, "event", event) == 0 &&
-            (!node_id || csilk_json_add_string(msg, "node_id", node_id) == 0) &&
-            (!payload || csilk_json_add_string(msg, "data", payload) == 0)) {
+        if (msg && csilk_json_add_string(msg, "event", event) &&
+            (!node_id || csilk_json_add_string(msg, "node_id", node_id)) &&
+            (!payload || csilk_json_add_string(msg, "data", payload))) {
             json = csilk_json_serialize(msg, NULL);
         }
         csilk_json_free(msg);

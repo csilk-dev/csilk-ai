@@ -107,7 +107,9 @@ resolve_templates(csilk_wf_ctx_t* ctx, const char* template)
 
             size_t        pat_full_len = (size_t)(end - pos + 2);
             char*         replacement = "(null)";
+            csilk_mutex_lock(&ctx->mutex);
             csilk_data_t* out = ctx->node_outputs[n->index];
+            csilk_mutex_unlock(&ctx->mutex);
 
             if (out && out->value) {
                 char* path_start = pos + strlen(base_pattern);
@@ -364,39 +366,63 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
     if (!ai) {
         return NULL;
     }
-    csilk_ai_tool_t*       tools = NULL;
-    csilk_wf_tool_entry_t* discovered = NULL;
-    size_t                 discovered_count = 0;
+    csilk_ai_tool_t*           tools = NULL;
+    csilk_wf_tool_entry_t*     static_tools = NULL;
+    size_t                     static_count = 0;
+    csilk_wf_tool_entry_t*     discovered = NULL;
+    size_t                     discovered_count = 0;
+    csilk_wf_tool_discovery_fn discovery_fn = NULL;
+    void*                      discovery_ud = NULL;
 
-    if (ctx->wf->tool_discovery) {
-        ctx->wf->tool_discovery(ctx->wf,
-                                ctx->wf->tools,
-                                ctx->wf->tool_count,
-                                &discovered,
-                                &discovered_count,
-                                ctx->wf->tool_discovery_user_data);
-    }
-
-    size_t total_tools = ctx->wf->tool_count + discovered_count;
-    if (total_tools > 0) {
-        tools = calloc(total_tools, sizeof(csilk_ai_tool_t));
-        for (size_t i = 0; i < ctx->wf->tool_count; i++) {
-            tools[i].type = "function";
-            tools[i].function.name = ctx->wf->tools[i].name;
-            tools[i].function.description = ctx->wf->tools[i].description;
-            if (ctx->wf->tools[i].parameters_json) {
-                tools[i].function.parameters_json =
-                    csilk_json_parse(ctx->wf->tools[i].parameters_json);
+    csilk_mutex_lock(&ctx->wf->monitor_mutex);
+    discovery_fn = ctx->wf->tool_discovery;
+    discovery_ud = ctx->wf->tool_discovery_user_data;
+    if (ctx->wf->tool_count > 0) {
+        static_tools = calloc(ctx->wf->tool_count, sizeof(csilk_wf_tool_entry_t));
+        if (static_tools) {
+            static_count = ctx->wf->tool_count;
+            for (size_t i = 0; i < static_count; i++) {
+                static_tools[i].name =
+                    ctx->wf->tools[i].name ? strdup(ctx->wf->tools[i].name) : NULL;
+                static_tools[i].description =
+                    ctx->wf->tools[i].description ? strdup(ctx->wf->tools[i].description) : NULL;
+                static_tools[i].parameters_json = ctx->wf->tools[i].parameters_json
+                                                      ? strdup(ctx->wf->tools[i].parameters_json)
+                                                      : NULL;
+                static_tools[i].fn = ctx->wf->tools[i].fn;
+                static_tools[i].user_data = ctx->wf->tools[i].user_data;
             }
         }
-        for (size_t i = 0; i < discovered_count; i++) {
-            size_t idx = ctx->wf->tool_count + i;
-            tools[idx].type = "function";
-            tools[idx].function.name = discovered[i].name;
-            tools[idx].function.description = discovered[i].description;
-            if (discovered[i].parameters_json) {
-                tools[idx].function.parameters_json =
-                    csilk_json_parse(discovered[i].parameters_json);
+    }
+    csilk_mutex_unlock(&ctx->wf->monitor_mutex);
+
+    if (discovery_fn) {
+        discovery_fn(
+            ctx->wf, static_tools, static_count, &discovered, &discovered_count, discovery_ud);
+    }
+
+    size_t total_tools = static_count + discovered_count;
+    if (total_tools > 0) {
+        tools = calloc(total_tools, sizeof(csilk_ai_tool_t));
+        if (tools) {
+            for (size_t i = 0; i < static_count; i++) {
+                tools[i].type = "function";
+                tools[i].function.name = static_tools[i].name;
+                tools[i].function.description = static_tools[i].description;
+                if (static_tools[i].parameters_json) {
+                    tools[i].function.parameters_json =
+                        csilk_json_parse(static_tools[i].parameters_json);
+                }
+            }
+            for (size_t i = 0; i < discovered_count; i++) {
+                size_t idx = static_count + i;
+                tools[idx].type = "function";
+                tools[idx].function.name = discovered[i].name;
+                tools[idx].function.description = discovered[i].description;
+                if (discovered[i].parameters_json) {
+                    tools[idx].function.parameters_json =
+                        csilk_json_parse(discovered[i].parameters_json);
+                }
             }
         }
     }
@@ -512,11 +538,11 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
                     const char* tc_name = res.tool_calls[i].name;
                     sws[i].args = res.tool_calls[i].arguments;
                     if (tc_name) {
-                        for (size_t j = 0; j < ctx->wf->tool_count; j++) {
-                            if (ctx->wf->tools[j].name &&
-                                strcmp(ctx->wf->tools[j].name, tc_name) == 0) {
-                                sws[i].fn = ctx->wf->tools[j].fn;
-                                sws[i].user_data = ctx->wf->tools[j].user_data;
+                        for (size_t j = 0; j < static_count; j++) {
+                            if (static_tools[j].name &&
+                                strcmp(static_tools[j].name, tc_name) == 0) {
+                                sws[i].fn = static_tools[j].fn;
+                                sws[i].user_data = static_tools[j].user_data;
                                 break;
                             }
                         }
@@ -594,14 +620,18 @@ ai_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_data)
     }
     free(msgs);
     if (tools) {
-        for (size_t i = 0; i < ctx->wf->tool_count; i++) {
+        for (size_t i = 0; i < total_tools; i++) {
             csilk_json_free(tools[i].function.parameters_json);
         }
-        for (size_t i = 0; i < discovered_count; i++) {
-            size_t idx = ctx->wf->tool_count + i;
-            csilk_json_free(tools[idx].function.parameters_json);
-        }
         free(tools);
+    }
+    if (static_tools) {
+        for (size_t i = 0; i < static_count; i++) {
+            free(static_tools[i].name);
+            free(static_tools[i].description);
+            free(static_tools[i].parameters_json);
+        }
+        free(static_tools);
     }
     if (discovered) {
         for (size_t i = 0; i < discovered_count; i++) {

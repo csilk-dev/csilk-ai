@@ -5,6 +5,8 @@
  * @copyright MIT License
  */
 
+#include <stdatomic.h>
+
 #include "csilk/drivers/ai/skill.h"
 #include "csilk/core/types.h"
 
@@ -16,6 +18,7 @@ struct csilk_ai_skill_s {
     csilk_skill_load_fn    load;
     void*                  user_data;
     csilk_skill_exec_cfg_t exec_cfg;
+    _Atomic int            active_refs;
 };
 
 CSILK_INTERNAL char* _csilk_skill_json_escape_result(const char* skill_name, const char* content);

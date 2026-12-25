@@ -14,6 +14,8 @@ csilk_wf_node_t* csilk_wf_get_node(csilk_wf_t* wf, const char* id);
 
 /* --- Shared Workflow Pointer Registry & Distributed Registry --- */
 static wf_ptr_registry_t g_distributed_reg = {0};
+static csilk_mq_t*       g_dist_subscribed_mqs[CSILK_WF_PTR_REG_CAP];
+static size_t            g_dist_subscribed_mq_count = 0;
 static csilk_mutex_t     g_wf_reg_mutex;
 static csilk_once_t      g_wf_reg_once = CSILK_ONCE_INIT;
 
@@ -199,7 +201,26 @@ csilk_wf_enable_distributed(csilk_wf_t* wf, csilk_mq_t* mq)
     wf->mq = mq;
     wf->dist_unregister_fn = _wf_distributed_unregister;
     _wf_ptr_registry_add(&g_distributed_reg, wf);
-    csilk_mq_subscribe(mq, "csilk.wf.results", on_remote_result);
+
+    int need_subscribe = 0;
+    csilk_once(&g_wf_reg_once, wf_reg_sync_init);
+    csilk_mutex_lock(&g_wf_reg_mutex);
+    int already = 0;
+    for (size_t i = 0; i < g_dist_subscribed_mq_count; i++) {
+        if (g_dist_subscribed_mqs[i] == mq) {
+            already = 1;
+            break;
+        }
+    }
+    if (!already && g_dist_subscribed_mq_count < CSILK_WF_PTR_REG_CAP) {
+        g_dist_subscribed_mqs[g_dist_subscribed_mq_count++] = mq;
+        need_subscribe = 1;
+    }
+    csilk_mutex_unlock(&g_wf_reg_mutex);
+
+    if (need_subscribe) {
+        csilk_mq_subscribe(mq, "csilk.wf.results", on_remote_result);
+    }
     CSILK_LOG_I("Workflow: enabled distributed execution on message queue topic "
                 "'csilk.wf.results' for workflow '%s'",
                 wf->name);

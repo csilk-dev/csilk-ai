@@ -30,17 +30,20 @@ typedef struct {
     uint8_t             last_cmd_type;
     char                last_payload[WF_CLUSTER_PAYLOAD_CAP];
     uint64_t            last_applied_index;
+    int                 in_flight;
 } wf_cluster_binding_t;
 
 static wf_cluster_binding_t s_bindings[WF_CLUSTER_MAX_BINDINGS];
 static size_t               s_binding_count = 0;
 static csilk_mutex_t        s_binding_mutex;
+static csilk_cond_t         s_binding_cond;
 static csilk_once_t         s_binding_once = CSILK_ONCE_INIT;
 
 static void
 wf_cluster_init_mutex(void)
 {
     csilk_mutex_init(&s_binding_mutex);
+    csilk_cond_init(&s_binding_cond);
 }
 
 static void
@@ -75,8 +78,7 @@ wf_sm_on_entry(uint64_t index, uint64_t term, const uint8_t* data, size_t len, v
     }
 
     csilk_wf_manager_t* mgr = NULL;
-    char                payload_copy[WF_CLUSTER_PAYLOAD_CAP];
-    payload_copy[0] = '\0';
+    char*               payload_copy = NULL;
 
     csilk_mutex_lock(&s_binding_mutex);
     if (slot->mgr != NULL && index > slot->last_applied_index) {
@@ -85,22 +87,36 @@ wf_sm_on_entry(uint64_t index, uint64_t term, const uint8_t* data, size_t len, v
         slot->has_last_cmd = 1;
         slot->last_cmd_type = data[0];
 
-        size_t plen = len - 1U;
-        if (plen >= sizeof(slot->last_payload)) {
-            plen = sizeof(slot->last_payload) - 1U;
+        size_t full_len = len - 1U;
+        size_t stored_len = full_len;
+        if (stored_len >= sizeof(slot->last_payload)) {
+            stored_len = sizeof(slot->last_payload) - 1U;
         }
-        if (plen > 0) {
-            memcpy(slot->last_payload, data + 1U, plen);
+        if (stored_len > 0) {
+            memcpy(slot->last_payload, data + 1U, stored_len);
         }
-        slot->last_payload[plen] = '\0';
-        mgr = slot->mgr;
-        memcpy(payload_copy, slot->last_payload, plen + 1U);
+        slot->last_payload[stored_len] = '\0';
+
+        if (full_len > 0 && data[1] == '{') {
+            payload_copy = malloc(full_len + 1U);
+            if (payload_copy) {
+                memcpy(payload_copy, data + 1U, full_len);
+                payload_copy[full_len] = '\0';
+                mgr = slot->mgr;
+                slot->in_flight++;
+            }
+        }
     }
     csilk_mutex_unlock(&s_binding_mutex);
 
-    if (mgr && payload_copy[0] == '{') {
+    if (mgr && payload_copy) {
         wf_sm_try_apply_dsl(mgr, payload_copy);
+        csilk_mutex_lock(&s_binding_mutex);
+        slot->in_flight--;
+        csilk_cond_broadcast(&s_binding_cond);
+        csilk_mutex_unlock(&s_binding_mutex);
     }
+    free(payload_copy);
 }
 
 static void
@@ -147,6 +163,10 @@ _wf_cluster_unbind_mgr(csilk_wf_manager_t* mgr)
     csilk_mutex_lock(&s_binding_mutex);
     for (size_t i = 0; i < s_binding_count; i++) {
         if (s_bindings[i].mgr == mgr) {
+            s_bindings[i].mgr = NULL;
+            while (s_bindings[i].in_flight > 0) {
+                csilk_cond_wait(&s_binding_cond, &s_binding_mutex);
+            }
             memset(&s_bindings[i], 0, sizeof(s_bindings[i]));
         }
     }

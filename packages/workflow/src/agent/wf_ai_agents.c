@@ -37,18 +37,80 @@ agent_react_node_handler(csilk_wf_ctx_t* ctx, csilk_data_t* input, void* user_da
     const char* user_prompt = (input && input->value) ? (const char*)input->value
                                                       : (config->prompt ? config->prompt : "");
 
-    if (ctx->wf && ctx->wf->tool_count > 0) {
-        csilk_ai_tool_registry_t* reg = csilk_ai_tool_registry_new();
-        if (reg) {
-            for (size_t i = 0; i < ctx->wf->tool_count; i++) {
-                csilk_ai_tool_registry_register(reg,
-                                                ctx->wf->tools[i].name,
-                                                ctx->wf->tools[i].description,
-                                                ctx->wf->tools[i].parameters_json,
-                                                (csilk_ai_tool_exec_fn)ctx->wf->tools[i].fn,
-                                                ctx->wf->tools[i].user_data);
-            }
+    if (ctx->wf) {
+        csilk_ai_tool_registry_t*  reg = NULL;
+        csilk_wf_tool_discovery_fn discovery_fn = NULL;
+        void*                      discovery_ud = NULL;
+        size_t                     static_count = 0;
+        csilk_wf_tool_entry_t*     static_tools = NULL;
 
+        csilk_mutex_lock(&ctx->wf->monitor_mutex);
+        discovery_fn = ctx->wf->tool_discovery;
+        discovery_ud = ctx->wf->tool_discovery_user_data;
+        if (ctx->wf->tool_count > 0) {
+            static_tools = calloc(ctx->wf->tool_count, sizeof(csilk_wf_tool_entry_t));
+            if (static_tools) {
+                static_count = ctx->wf->tool_count;
+                for (size_t i = 0; i < static_count; i++) {
+                    static_tools[i].name =
+                        ctx->wf->tools[i].name ? strdup(ctx->wf->tools[i].name) : NULL;
+                    static_tools[i].description = ctx->wf->tools[i].description
+                                                      ? strdup(ctx->wf->tools[i].description)
+                                                      : NULL;
+                    static_tools[i].parameters_json =
+                        ctx->wf->tools[i].parameters_json
+                            ? strdup(ctx->wf->tools[i].parameters_json)
+                            : NULL;
+                    static_tools[i].fn = ctx->wf->tools[i].fn;
+                    static_tools[i].user_data = ctx->wf->tools[i].user_data;
+                }
+            }
+        }
+        csilk_mutex_unlock(&ctx->wf->monitor_mutex);
+
+        csilk_wf_tool_entry_t* discovered = NULL;
+        size_t                 discovered_count = 0;
+        if (discovery_fn) {
+            discovery_fn(
+                ctx->wf, static_tools, static_count, &discovered, &discovered_count, discovery_ud);
+        }
+
+        if (static_count + discovered_count > 0) {
+            reg = csilk_ai_tool_registry_new();
+            if (reg) {
+                for (size_t i = 0; i < static_count; i++) {
+                    csilk_ai_tool_registry_register(reg,
+                                                    static_tools[i].name,
+                                                    static_tools[i].description,
+                                                    static_tools[i].parameters_json,
+                                                    (csilk_ai_tool_exec_fn)static_tools[i].fn,
+                                                    static_tools[i].user_data);
+                }
+                for (size_t i = 0; i < discovered_count; i++) {
+                    csilk_ai_tool_registry_register(reg,
+                                                    discovered[i].name,
+                                                    discovered[i].description,
+                                                    discovered[i].parameters_json,
+                                                    (csilk_ai_tool_exec_fn)discovered[i].fn,
+                                                    discovered[i].user_data);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < static_count; i++) {
+            free(static_tools[i].name);
+            free(static_tools[i].description);
+            free(static_tools[i].parameters_json);
+        }
+        free(static_tools);
+        for (size_t i = 0; i < discovered_count; i++) {
+            free(discovered[i].name);
+            free(discovered[i].description);
+            free(discovered[i].parameters_json);
+        }
+        free(discovered);
+
+        if (reg) {
             csilk_ai_t* ai = csilk_ai_new("openai", NULL, NULL);
             if (ai) {
                 char* final_text = NULL;

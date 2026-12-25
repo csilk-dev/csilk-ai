@@ -215,6 +215,7 @@ skill_mq_on_invoke(csilk_mq_ctx_t* ctx)
         if (g_remote_workers[i].mq == mq && g_remote_workers[i].sk &&
             strcmp(g_remote_workers[i].sk->meta.name, skill_name) == 0) {
             worker_sk = g_remote_workers[i].sk;
+            atomic_fetch_add(&worker_sk->active_refs, 1);
             break;
         }
     }
@@ -245,6 +246,7 @@ skill_mq_on_invoke(csilk_mq_ctx_t* ctx)
 
     /* Wrap the execution output with the correlation `idem` key so the caller's
      * result subscriber can match it deterministically. */
+    atomic_fetch_sub(&worker_sk->active_refs, 1);
     csilk_json_t* env = exec_out ? csilk_json_parse(exec_out) : NULL;
     if (!env) {
         env = csilk_json_object();
@@ -282,21 +284,26 @@ skill_mq_on_invoke(csilk_mq_ctx_t* ctx)
     csilk_json_free(js);
 }
 
-static void
-ensure_mq_remote_subscribed(csilk_mq_t* mq)
+static int
+mark_mq_remote_subscribed_locked(csilk_mq_t* mq)
 {
-    int already = 0;
     for (size_t i = 0; i < g_subscribed_mq_count; i++) {
         if (g_subscribed_mqs[i] == mq) {
-            already = 1;
-            break;
+            return 0;
         }
     }
-    if (!already && g_subscribed_mq_count < SKILL_MAX_REMOTE_WORKERS) {
+    if (g_subscribed_mq_count < SKILL_MAX_REMOTE_WORKERS) {
         g_subscribed_mqs[g_subscribed_mq_count++] = mq;
-        csilk_mq_subscribe(mq, "csilk.skill.invoke", skill_mq_on_invoke);
-        csilk_mq_subscribe(mq, "csilk.skill.result", skill_mq_on_result);
+        return 1;
     }
+    return 0;
+}
+
+static void
+subscribe_mq_remote_topics(csilk_mq_t* mq)
+{
+    csilk_mq_subscribe(mq, "csilk.skill.invoke", skill_mq_on_invoke);
+    csilk_mq_subscribe(mq, "csilk.skill.result", skill_mq_on_result);
 }
 
 static uint64_t
@@ -338,12 +345,16 @@ csilk_ai_skill_worker_register(csilk_ai_skill_t* sk, csilk_mq_t* mq)
     ensure_remote_state();
     csilk_mutex_lock(&g_remote_mutex);
     uint64_t now = now_monotonic_ms();
+    int need_sub = 0;
     for (size_t i = 0; i < g_remote_worker_count; i++) {
         if (g_remote_workers[i].sk == sk && g_remote_workers[i].mq == mq) {
             g_remote_workers[i].last_heartbeat = now;
             g_remote_workers[i].is_healthy = 1;
-            ensure_mq_remote_subscribed(mq);
+            need_sub = mark_mq_remote_subscribed_locked(mq);
             csilk_mutex_unlock(&g_remote_mutex);
+            if (need_sub) {
+                subscribe_mq_remote_topics(mq);
+            }
             return 0;
         }
     }
@@ -356,8 +367,11 @@ csilk_ai_skill_worker_register(csilk_ai_skill_t* sk, csilk_mq_t* mq)
     g_remote_workers[g_remote_worker_count].last_heartbeat = now;
     g_remote_workers[g_remote_worker_count].is_healthy = 1;
     g_remote_worker_count++;
-    ensure_mq_remote_subscribed(mq);
+    need_sub = mark_mq_remote_subscribed_locked(mq);
     csilk_mutex_unlock(&g_remote_mutex);
+    if (need_sub) {
+        subscribe_mq_remote_topics(mq);
+    }
     return 0;
 }
 
@@ -424,7 +438,7 @@ csilk_ai_skill_invoke_remote(csilk_ai_skill_t* sk,
     /* Register pending waiter slot and result subscription before publishing so
      * synchronous or fast in-loop replies are never missed. */
     csilk_mutex_lock(&g_remote_mutex);
-    ensure_mq_remote_subscribed(mq);
+    int                     need_sub = mark_mq_remote_subscribed_locked(mq);
     skill_remote_pending_t* slot = NULL;
     for (size_t i = 0; i < SKILL_MAX_REMOTE_PENDING; i++) {
         if (!g_remote_pending[i].active) {
@@ -440,6 +454,10 @@ csilk_ai_skill_invoke_remote(csilk_ai_skill_t* sk,
         }
     }
     csilk_mutex_unlock(&g_remote_mutex);
+
+    if (need_sub) {
+        subscribe_mq_remote_topics(mq);
+    }
 
     if (!slot) {
         free(payload);
@@ -509,10 +527,14 @@ csilk_ai_skill_invoke_remote(csilk_ai_skill_t* sk,
     csilk_mutex_unlock(&g_remote_mutex);
 
     if (!final_res) {
-        char errbuf[320];
-        snprintf(
-            errbuf, sizeof(errbuf), "{\"error\":\"remote skill timeout\",\"idem\":\"%s\"}", idem);
-        *out_result = strdup(errbuf);
+        csilk_json_t* err_obj = csilk_json_object();
+        char*         err_json = NULL;
+        if (err_obj && csilk_json_add_string(err_obj, "error", "remote skill timeout") &&
+            csilk_json_add_string(err_obj, "idem", idem)) {
+            err_json = csilk_json_serialize(err_obj, NULL);
+        }
+        csilk_json_free(err_obj);
+        *out_result = err_json ? err_json : strdup("{\"error\":\"remote skill timeout\"}");
         return -1;
     }
     *out_result = final_res;
