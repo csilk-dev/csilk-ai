@@ -99,7 +99,7 @@ ai_ensure_default_drivers(void)
 void
 csilk_ai_register_driver(const csilk_ai_driver_t* driver)
 {
-    if (!driver || !driver->name) {
+    if (!driver || !driver->name || !driver->init || !driver->chat) {
         return;
     }
     registry_ensure_init();
@@ -129,6 +129,9 @@ csilk_ai_register_driver(const csilk_ai_driver_t* driver)
 static const csilk_ai_driver_t*
 find_driver(const char* name)
 {
+    if (!name) {
+        return NULL;
+    }
     ai_ensure_default_drivers();
     csilk_mutex_lock(&g_registry_mutex);
     for (size_t i = 0; i < g_driver_count; i++) {
@@ -158,6 +161,10 @@ find_driver(const char* name)
 csilk_ai_t*
 csilk_ai_new(const char* driver_name, const char* api_key, const char* base_url)
 {
+    if (!driver_name) {
+        CSILK_LOG_E("Failed to create AI instance: driver_name is NULL");
+        return NULL;
+    }
     ai_ensure_default_drivers();
 
     const csilk_ai_driver_t* driver = find_driver(driver_name);
@@ -177,13 +184,17 @@ csilk_ai_new(const char* driver_name, const char* api_key, const char* base_url)
     csilk_ai_t* ai = malloc(sizeof(csilk_ai_t));
     if (!ai) {
         CSILK_LOG_E("Failed to allocate memory for AI instance (driver: '%s')", driver_name);
-        driver->free(state);
+        if (driver->free) {
+            driver->free(state);
+        }
         return NULL;
     }
 
     if (csilk_mutex_init(&ai->mutex) != 0) {
         CSILK_LOG_E("Failed to initialize mutex for AI instance (driver: '%s')", driver_name);
-        driver->free(state);
+        if (driver->free) {
+            driver->free(state);
+        }
         free(ai);
         return NULL;
     }
@@ -344,14 +355,20 @@ csilk_ai_chat_ctx(csilk_ai_t*                    ai,
         if (trace) {
             csilk_ai_trace_set_provider(
                 trace, ai->driver ? ai->driver->name : "ai", req->model ? req->model : "default");
-            trace->latency_ms = (double)latency_ms;
+            trace->latency_ms = (long)latency_ms;
             if (rc == 0) {
                 trace->prompt_tokens = res->prompt_tokens;
                 trace->completion_tokens = res->completion_tokens;
                 trace->total_tokens = res->total_tokens;
+            } else {
+                csilk_ai_trace_finish(trace, "error", res->error_message);
+                trace->latency_ms = (long)latency_ms;
             }
-            csilk_set(ctx, "ai_trace", trace);
-            csilk_ctx_defer(ctx, _csilk_ai_trace_heap_defer, trace);
+            if (csilk_ctx_defer(ctx, _csilk_ai_trace_heap_defer, trace) != 0) {
+                _csilk_ai_trace_heap_defer(trace);
+            } else {
+                csilk_set(ctx, "ai_trace", trace);
+            }
         }
     }
     return rc;
@@ -365,6 +382,8 @@ typedef struct {
     csilk_ai_t*              ai;            /**< AI engine handle. */
     csilk_ai_chat_request_t  req_copy;      /**< Deep-copied request parameters. */
     csilk_ai_message_t*      messages_copy; /**< Cloned messages array. */
+    char**                   stop_copy;     /**< Cloned stop sequences array. */
+    csilk_ai_tool_t*         tools_copy;    /**< Cloned tools array. */
     csilk_ai_chat_response_t res;           /**< Response buffer (filled by worker). */
     csilk_ai_chat_async_cb   cb;            /**< Completion callback. */
     void*                    user_data;     /**< Opaque user context for callback. */
@@ -380,8 +399,26 @@ free_async_chat_req(async_chat_req_t* ar)
     free((char*)ar->req_copy.model);
     free((char*)ar->req_copy.user);
     free((char*)ar->req_copy.tool_choice);
+    free((char*)ar->req_copy.reasoning_effort);
     if (ar->req_copy.chat_template_kwargs) {
         csilk_json_free((csilk_json_t*)ar->req_copy.chat_template_kwargs);
+    }
+    if (ar->stop_copy) {
+        for (size_t i = 0; i < ar->req_copy.stop_count; i++) {
+            free(ar->stop_copy[i]);
+        }
+        free(ar->stop_copy);
+    }
+    if (ar->tools_copy) {
+        for (size_t i = 0; i < ar->req_copy.tool_count; i++) {
+            free((char*)ar->tools_copy[i].type);
+            free((char*)ar->tools_copy[i].function.name);
+            free((char*)ar->tools_copy[i].function.description);
+            if (ar->tools_copy[i].function.parameters_json) {
+                csilk_json_free((csilk_json_t*)ar->tools_copy[i].function.parameters_json);
+            }
+        }
+        free(ar->tools_copy);
     }
     if (ar->messages_copy) {
         for (size_t i = 0; i < ar->req_copy.message_count; i++) {
@@ -401,6 +438,19 @@ free_async_chat_req(async_chat_req_t* ar)
     }
     csilk_ai_chat_response_free(&ar->res);
     free(ar);
+}
+
+static char*
+dup_opt_str(const char* src, bool* oom)
+{
+    if (!src) {
+        return NULL;
+    }
+    char* copy = strdup(src);
+    if (!copy) {
+        *oom = true;
+    }
+    return copy;
 }
 
 /** @brief Thread-pool work callback — runs csilk_ai_chat() off the main
@@ -454,7 +504,7 @@ csilk_ai_chat_async(csilk_ai_t*                    ai,
     }
 
     csilk_io_work_t*  work = malloc(sizeof(csilk_io_work_t));
-    async_chat_req_t* ar = malloc(sizeof(async_chat_req_t));
+    async_chat_req_t* ar = calloc(1, sizeof(async_chat_req_t));
     if (!work || !ar) {
         CSILK_LOG_E("Failed to allocate memory for async chat request");
         free(work);
@@ -462,58 +512,112 @@ csilk_ai_chat_async(csilk_ai_t*                    ai,
         return;
     }
 
+    bool oom = false;
     ar->ai = ai;
     ar->req_copy = *req;
-    ar->req_copy.model = req->model ? strdup(req->model) : NULL;
-    ar->req_copy.user = req->user ? strdup(req->user) : NULL;
-    ar->req_copy.tool_choice = req->tool_choice ? strdup(req->tool_choice) : NULL;
-    ar->req_copy.chat_template_kwargs =
-        req->chat_template_kwargs ? csilk_json_copy((csilk_json_t*)req->chat_template_kwargs)
-                                  : NULL;
-    if (req->messages && req->message_count > 0) {
+    /* Clear borrowed pointers immediately so cleanup only frees our copies. */
+    ar->req_copy.model = NULL;
+    ar->req_copy.user = NULL;
+    ar->req_copy.tool_choice = NULL;
+    ar->req_copy.reasoning_effort = NULL;
+    ar->req_copy.chat_template_kwargs = NULL;
+    ar->req_copy.messages = NULL;
+    ar->req_copy.message_count = 0;
+    ar->req_copy.stop = NULL;
+    ar->req_copy.stop_count = 0;
+    ar->req_copy.tools = NULL;
+    ar->req_copy.tool_count = 0;
+
+    ar->req_copy.model = dup_opt_str(req->model, &oom);
+    ar->req_copy.user = dup_opt_str(req->user, &oom);
+    ar->req_copy.tool_choice = dup_opt_str(req->tool_choice, &oom);
+    ar->req_copy.reasoning_effort = dup_opt_str(req->reasoning_effort, &oom);
+    if (req->chat_template_kwargs) {
+        ar->req_copy.chat_template_kwargs =
+            csilk_json_copy((csilk_json_t*)req->chat_template_kwargs);
+        if (!ar->req_copy.chat_template_kwargs) {
+            oom = true;
+        }
+    }
+
+    if (!oom && req->stop && req->stop_count > 0) {
+        ar->stop_copy = calloc(req->stop_count, sizeof(char*));
+        if (!ar->stop_copy) {
+            oom = true;
+        } else {
+            ar->req_copy.stop_count = req->stop_count;
+            ar->req_copy.stop = (const char**)ar->stop_copy;
+            for (size_t i = 0; i < req->stop_count && !oom; i++) {
+                ar->stop_copy[i] = dup_opt_str(req->stop[i], &oom);
+            }
+        }
+    }
+
+    if (!oom && req->tools && req->tool_count > 0) {
+        ar->tools_copy = calloc(req->tool_count, sizeof(csilk_ai_tool_t));
+        if (!ar->tools_copy) {
+            oom = true;
+        } else {
+            ar->req_copy.tool_count = req->tool_count;
+            ar->req_copy.tools = ar->tools_copy;
+            for (size_t i = 0; i < req->tool_count && !oom; i++) {
+                ar->tools_copy[i].type = dup_opt_str(req->tools[i].type, &oom);
+                ar->tools_copy[i].function.name = dup_opt_str(req->tools[i].function.name, &oom);
+                ar->tools_copy[i].function.description =
+                    dup_opt_str(req->tools[i].function.description, &oom);
+                if (!oom && req->tools[i].function.parameters_json) {
+                    ar->tools_copy[i].function.parameters_json =
+                        csilk_json_copy((csilk_json_t*)req->tools[i].function.parameters_json);
+                    if (!ar->tools_copy[i].function.parameters_json) {
+                        oom = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!oom && req->messages && req->message_count > 0) {
         ar->messages_copy = calloc(req->message_count, sizeof(csilk_ai_message_t));
-        if (ar->messages_copy) {
-            for (size_t i = 0; i < req->message_count; i++) {
-                ar->messages_copy[i].role =
-                    req->messages[i].role ? strdup(req->messages[i].role) : NULL;
-                ar->messages_copy[i].content =
-                    req->messages[i].content ? strdup(req->messages[i].content) : NULL;
+        if (!ar->messages_copy) {
+            oom = true;
+        } else {
+            ar->req_copy.message_count = req->message_count;
+            ar->req_copy.messages = ar->messages_copy;
+            for (size_t i = 0; i < req->message_count && !oom; i++) {
+                ar->messages_copy[i].role = dup_opt_str(req->messages[i].role, &oom);
+                ar->messages_copy[i].content = dup_opt_str(req->messages[i].content, &oom);
                 ar->messages_copy[i].tool_call_id =
-                    req->messages[i].tool_call_id ? strdup(req->messages[i].tool_call_id) : NULL;
-                if (req->messages[i].tool_calls && req->messages[i].tool_call_count > 0) {
-                    ar->messages_copy[i].tool_call_count = req->messages[i].tool_call_count;
+                    dup_opt_str(req->messages[i].tool_call_id, &oom);
+                if (!oom && req->messages[i].tool_calls && req->messages[i].tool_call_count > 0) {
                     ar->messages_copy[i].tool_calls =
                         calloc(req->messages[i].tool_call_count, sizeof(csilk_ai_tool_call_t));
-                    if (ar->messages_copy[i].tool_calls) {
-                        for (size_t j = 0; j < req->messages[i].tool_call_count; j++) {
+                    if (!ar->messages_copy[i].tool_calls) {
+                        oom = true;
+                    } else {
+                        ar->messages_copy[i].tool_call_count = req->messages[i].tool_call_count;
+                        for (size_t j = 0; j < req->messages[i].tool_call_count && !oom; j++) {
                             ar->messages_copy[i].tool_calls[j].id =
-                                req->messages[i].tool_calls[j].id
-                                    ? strdup(req->messages[i].tool_calls[j].id)
-                                    : NULL;
+                                dup_opt_str(req->messages[i].tool_calls[j].id, &oom);
                             ar->messages_copy[i].tool_calls[j].name =
-                                req->messages[i].tool_calls[j].name
-                                    ? strdup(req->messages[i].tool_calls[j].name)
-                                    : NULL;
+                                dup_opt_str(req->messages[i].tool_calls[j].name, &oom);
                             ar->messages_copy[i].tool_calls[j].arguments =
-                                req->messages[i].tool_calls[j].arguments
-                                    ? strdup(req->messages[i].tool_calls[j].arguments)
-                                    : NULL;
+                                dup_opt_str(req->messages[i].tool_calls[j].arguments, &oom);
                         }
                     }
                 }
             }
-            ar->req_copy.messages = ar->messages_copy;
-        } else {
-            ar->req_copy.message_count = 0;
-            ar->req_copy.messages = NULL;
         }
-    } else {
-        ar->messages_copy = NULL;
-        ar->req_copy.messages = NULL;
     }
+
+    if (oom) {
+        CSILK_LOG_E("Failed to clone async chat request (OOM)");
+        free_async_chat_req(ar);
+        free(work);
+        return;
+    }
+
     ar->cb = cb;
     ar->user_data = user_data;
-    memset(&ar->res, 0, sizeof(ar->res));
 
     work->data = ar;
     CSILK_LOG_D("Queueing async chat request for model '%s'", req->model ? req->model : "default");
@@ -597,14 +701,31 @@ csilk_ai_embeddings(csilk_ai_t*                     ai,
  *  callback (thread-pool thread) and after-work callback (main loop). */
 typedef struct {
     csilk_ai_t*                    ai;
-    const char*                    model;
-    const char**                   input;
+    char*                          model;
+    char**                         input;
     size_t                         count;
     csilk_ai_embeddings_response_t res;
     csilk_ai_embeddings_async_cb   cb;
     void*                          user_data;
     int                            status;
 } async_emb_req_t;
+
+static void
+free_async_emb_req(async_emb_req_t* ar)
+{
+    if (!ar) {
+        return;
+    }
+    free(ar->model);
+    if (ar->input) {
+        for (size_t i = 0; i < ar->count; i++) {
+            free(ar->input[i]);
+        }
+        free(ar->input);
+    }
+    csilk_ai_embeddings_response_free(&ar->res);
+    free(ar);
+}
 
 /** @brief Thread-pool work callback for async embeddings.
  *  Runs csilk_ai_embeddings() off the main loop thread, storing
@@ -613,7 +734,8 @@ static void
 emb_work_cb(csilk_io_work_t* req)
 {
     async_emb_req_t* ar = (async_emb_req_t*)req->data;
-    ar->status = csilk_ai_embeddings(ar->ai, ar->model, ar->input, ar->count, &ar->res);
+    ar->status =
+        csilk_ai_embeddings(ar->ai, ar->model, (const char**)ar->input, ar->count, &ar->res);
 }
 
 /** @brief After-work callback for async embeddings — delivers the
@@ -625,8 +747,7 @@ emb_after_work_cb(csilk_io_work_t* req, int status)
     (void)status;
     async_emb_req_t* ar = (async_emb_req_t*)req->data;
     ar->cb(ar->status, &ar->res, ar->user_data);
-    csilk_ai_embeddings_response_free(&ar->res);
-    free(ar);
+    free_async_emb_req(ar);
     free(req);
 }
 
@@ -658,7 +779,7 @@ csilk_ai_embeddings_async(csilk_ai_t*                  ai,
     }
 
     csilk_io_work_t* work = malloc(sizeof(csilk_io_work_t));
-    async_emb_req_t* ar = malloc(sizeof(async_emb_req_t));
+    async_emb_req_t* ar = calloc(1, sizeof(async_emb_req_t));
     if (!work || !ar) {
         CSILK_LOG_E("Failed to allocate memory for async embeddings request");
         free(work);
@@ -667,17 +788,41 @@ csilk_ai_embeddings_async(csilk_ai_t*                  ai,
     }
 
     ar->ai = ai;
-    ar->model = model;
-    ar->input = input;
-    ar->count = count;
+    ar->model = strdup(model);
+    if (!ar->model) {
+        free_async_emb_req(ar);
+        free(work);
+        return;
+    }
+    if (count > 0) {
+        ar->input = calloc(count, sizeof(char*));
+        if (!ar->input) {
+            free_async_emb_req(ar);
+            free(work);
+            return;
+        }
+        ar->count = count;
+        for (size_t i = 0; i < count; i++) {
+            if (!input[i]) {
+                free_async_emb_req(ar);
+                free(work);
+                return;
+            }
+            ar->input[i] = strdup(input[i]);
+            if (!ar->input[i]) {
+                free_async_emb_req(ar);
+                free(work);
+                return;
+            }
+        }
+    }
     ar->cb = cb;
     ar->user_data = user_data;
-    memset(&ar->res, 0, sizeof(ar->res));
 
     work->data = ar;
     CSILK_LOG_D("Queueing async embeddings request for model '%s' (inputs: %zu)", model, count);
     if (csilk_io_queue_work(csilk_io_default_loop(), work, emb_work_cb, emb_after_work_cb) != 0) {
-        free(ar);
+        free_async_emb_req(ar);
         free(work);
     }
 }
@@ -722,6 +867,7 @@ csilk_ai_chat_response_free(csilk_ai_chat_response_t* res)
     }
     free(res->raw_response);
     free(res->error_message);
+    memset(res, 0, sizeof(*res));
 }
 
 /** @brief Free dynamically allocated fields in an embeddings response.
@@ -735,4 +881,5 @@ csilk_ai_embeddings_response_free(csilk_ai_embeddings_response_t* res)
     }
     free(res->values);
     free(res->error_message);
+    memset(res, 0, sizeof(*res));
 }
