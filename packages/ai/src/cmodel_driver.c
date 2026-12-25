@@ -58,8 +58,22 @@ dup_cm_view(cm_str_view_t v)
     return out;
 }
 
+#define CMODEL_CLIENT_CACHE_MAX 32U
+#define CMODEL_MAX_STREAM_BYTES (16U * 1024U * 1024U)
+
 static bool
-append_cm_view(char** buf, size_t* len, cm_str_view_t chunk)
+api_key_is_safe(const char* key)
+{
+    for (const unsigned char* p = (const unsigned char*)key; *p; p++) {
+        if (*p < 0x20 || *p == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool
+append_cm_view(char** buf, size_t* len, size_t* cap, cm_str_view_t chunk)
 {
     if (!chunk.data || chunk.len == 0) {
         return true;
@@ -67,14 +81,26 @@ append_cm_view(char** buf, size_t* len, cm_str_view_t chunk)
     if (chunk.len > SIZE_MAX - *len - 1) {
         return false;
     }
-    char* nb = realloc(*buf, *len + chunk.len + 1);
-    if (!nb) {
-        return false;
+    size_t need = *len + chunk.len + 1;
+    if (need > *cap) {
+        size_t ncap = *cap ? *cap : 256U;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2;
+        }
+        char* nb = realloc(*buf, ncap);
+        if (!nb) {
+            return false;
+        }
+        *buf = nb;
+        *cap = ncap;
     }
-    memcpy(nb + *len, chunk.data, chunk.len);
+    memcpy(*buf + *len, chunk.data, chunk.len);
     *len += chunk.len;
-    nb[*len] = '\0';
-    *buf = nb;
+    (*buf)[*len] = '\0';
     return true;
 }
 
@@ -86,7 +112,14 @@ cmodel_url_allowed(const char* url)
     }
     const char* strict = getenv("CSILK_STRICT_SSRF");
     bool        allow_private = !(strict && strcmp(strict, "1") == 0);
-    return csilk_security_url_is_ssrf_safe(url, allow_private);
+    if (!allow_private) {
+        char host[256] = {0};
+        char ip[64] = {0};
+        int  port = 0;
+        return csilk_security_url_resolve_ssrf_safe(
+            url, false, host, sizeof(host), ip, sizeof(ip), &port);
+    }
+    return csilk_security_url_is_ssrf_safe(url, true);
 }
 
 static char*
@@ -158,6 +191,9 @@ cmodel_driver_init_with_spec(const cmodel_driver_spec_t* spec,
     if (spec->require_non_empty_key && (!api_key || !api_key[0])) {
         return nullptr;
     }
+    if (api_key && !api_key_is_safe(api_key)) {
+        return nullptr; /* reject CR/LF/control chars (HTTP header injection) */
+    }
 
     cmodel_state_t* st = calloc(1, sizeof(*st));
     if (!st) {
@@ -211,19 +247,28 @@ cmodel_driver_free(void* state_ptr)
 }
 
 static cm_client_t*
-cmodel_get_or_create_client(
-    cmodel_state_t* st, const char* model, int timeout_ms, cm_error_t* err, cm_status_t* out_rc)
+cmodel_acquire_client(cmodel_state_t* st,
+                      const char*     model,
+                      int             timeout_ms,
+                      bool*           out_uncached,
+                      cm_error_t*     err,
+                      cm_status_t*    out_rc)
 {
     *out_rc = CM_OK;
+    *out_uncached = false;
     csilk_mutex_lock(&st->mu);
 
     for (size_t i = 0; i < st->client_count; i++) {
         if (st->clients[i].timeout_ms == timeout_ms && strcmp(st->clients[i].model, model) == 0) {
+            st->clients[i].in_flight++;
+            st->clients[i].last_used = ++st->client_clock;
             cm_client_t* cached = st->clients[i].client;
             csilk_mutex_unlock(&st->mu);
             return cached;
         }
     }
+
+    csilk_mutex_unlock(&st->mu);
 
     cm_client_config_t cfg;
     cm_client_config_init(&cfg);
@@ -237,7 +282,6 @@ cmodel_get_or_create_client(
     cm_client_t* client = cm_client_create(&cfg, err);
     if (!client) {
         *out_rc = (err && err->code != CM_OK) ? err->code : CM_ERR_NO_MEMORY;
-        csilk_mutex_unlock(&st->mu);
         return nullptr;
     }
 
@@ -261,7 +305,6 @@ cmodel_get_or_create_client(
     if (rc != CM_OK) {
         *out_rc = rc;
         cm_client_destroy(client);
-        csilk_mutex_unlock(&st->mu);
         return nullptr;
     }
 
@@ -284,7 +327,6 @@ cmodel_get_or_create_client(
     if (rc != CM_OK) {
         *out_rc = rc;
         cm_client_destroy(client);
-        csilk_mutex_unlock(&st->mu);
         return nullptr;
     }
 
@@ -292,45 +334,110 @@ cmodel_get_or_create_client(
     if (rc != CM_OK) {
         *out_rc = rc;
         cm_client_destroy(client);
-        csilk_mutex_unlock(&st->mu);
         return nullptr;
+    }
+
+    char*        model_dup = strdup(model);
+    cm_client_t* evicted = nullptr;
+
+    csilk_mutex_lock(&st->mu);
+    /* Re-check in case another thread populated the same key concurrently. */
+    for (size_t i = 0; i < st->client_count; i++) {
+        if (st->clients[i].timeout_ms == timeout_ms && strcmp(st->clients[i].model, model) == 0) {
+            st->clients[i].in_flight++;
+            st->clients[i].last_used = ++st->client_clock;
+            cm_client_t* cached = st->clients[i].client;
+            csilk_mutex_unlock(&st->mu);
+            free(model_dup);
+            cm_client_destroy(client);
+            return cached;
+        }
+    }
+
+    if (!model_dup) {
+        csilk_mutex_unlock(&st->mu);
+        *out_uncached = true;
+        return client;
+    }
+
+    if (st->client_count >= CMODEL_CLIENT_CACHE_MAX) {
+        size_t victim = st->client_count;
+        for (size_t i = 0; i < st->client_count; i++) {
+            if (st->clients[i].in_flight == 0 &&
+                (victim == st->client_count ||
+                 st->clients[i].last_used < st->clients[victim].last_used)) {
+                victim = i;
+            }
+        }
+        if (victim == st->client_count) {
+            /* All cached entries are actively in flight: use this client once. */
+            csilk_mutex_unlock(&st->mu);
+            free(model_dup);
+            *out_uncached = true;
+            return client;
+        }
+        evicted = st->clients[victim].client;
+        free(st->clients[victim].model);
+        st->clients[victim] = (cmodel_client_entry_t){
+            .model = model_dup,
+            .timeout_ms = timeout_ms,
+            .client = client,
+            .in_flight = 1,
+            .last_used = ++st->client_clock,
+        };
+        csilk_mutex_unlock(&st->mu);
+        cm_client_destroy(evicted);
+        return client;
     }
 
     if (st->client_count == st->client_cap) {
         size_t ncap = st->client_cap == 0 ? 4 : st->client_cap * 2;
-        if (ncap > SIZE_MAX / sizeof(cmodel_client_entry_t)) {
-            *out_rc = CM_ERR_NO_MEMORY;
-            cm_client_destroy(client);
-            csilk_mutex_unlock(&st->mu);
-            return nullptr;
+        if (ncap > CMODEL_CLIENT_CACHE_MAX) {
+            ncap = CMODEL_CLIENT_CACHE_MAX;
         }
         cmodel_client_entry_t* nentries = realloc(st->clients, ncap * sizeof(*nentries));
         if (!nentries) {
-            *out_rc = CM_ERR_NO_MEMORY;
-            cm_client_destroy(client);
             csilk_mutex_unlock(&st->mu);
-            return nullptr;
+            free(model_dup);
+            *out_uncached = true;
+            return client;
         }
         st->clients = nentries;
         st->client_cap = ncap;
-    }
-
-    char* model_dup = strdup(model);
-    if (!model_dup) {
-        *out_rc = CM_ERR_NO_MEMORY;
-        cm_client_destroy(client);
-        csilk_mutex_unlock(&st->mu);
-        return nullptr;
     }
 
     st->clients[st->client_count++] = (cmodel_client_entry_t){
         .model = model_dup,
         .timeout_ms = timeout_ms,
         .client = client,
+        .in_flight = 1,
+        .last_used = ++st->client_clock,
     };
 
     csilk_mutex_unlock(&st->mu);
     return client;
+}
+
+static void
+cmodel_release_client(cmodel_state_t* st, cm_client_t* client, bool uncached)
+{
+    if (!client) {
+        return;
+    }
+    if (uncached) {
+        cm_client_destroy(client);
+        return;
+    }
+    csilk_mutex_lock(&st->mu);
+    for (size_t i = 0; i < st->client_count; i++) {
+        if (st->clients[i].client == client) {
+            if (st->clients[i].in_flight > 0) {
+                st->clients[i].in_flight--;
+            }
+            break;
+        }
+    }
+    csilk_mutex_unlock(&st->mu);
 }
 
 static cm_role_t
@@ -394,38 +501,117 @@ build_provider_options_json(const cmodel_driver_spec_t* spec, const csilk_ai_cha
         return nullptr;
     }
 
-    if (req->user && req->user[0]) {
-        csilk_json_add_string(ns, "user", req->user);
-    }
-    if (req->reasoning_effort && req->reasoning_effort[0]) {
-        csilk_json_add_string(ns, "reasoning_effort", req->reasoning_effort);
-    }
-    if (req->has_enable_thinking) {
-        if (spec->protocol == CM_PROTOCOL_OLLAMA) {
-            csilk_json_add_bool(ns, "think", req->enable_thinking);
-        } else if (spec->protocol == CM_PROTOCOL_DASHSCOPE) {
-            csilk_json_add_bool(ns, "enable_thinking", req->enable_thinking);
+    /* Emit only keys valid for each wire protocol (cmodel merges ns verbatim
+     * into the top-level request object). */
+    switch (spec->protocol) {
+    case CM_PROTOCOL_ANTHROPIC:
+        if (req->user && req->user[0]) {
+            csilk_json_t* meta = csilk_json_object();
+            if (!meta) {
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+            csilk_json_add_string(meta, "user_id", req->user);
+            if (!csilk_json_add_object(ns, "metadata", meta)) {
+                csilk_json_free(meta);
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
         }
-    }
-    if (req->chat_template_kwargs ||
-        (req->has_enable_thinking && spec->protocol != CM_PROTOCOL_OLLAMA &&
-         spec->protocol != CM_PROTOCOL_DASHSCOPE)) {
-        csilk_json_t* ctk = req->chat_template_kwargs
-                                ? csilk_json_copy((csilk_json_t*)req->chat_template_kwargs)
-                                : csilk_json_object();
-        if (!ctk) {
-            csilk_json_free(ns);
-            csilk_json_free(root);
-            return nullptr;
+        if (req->has_enable_thinking) {
+            csilk_json_t* th = csilk_json_object();
+            if (!th) {
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+            csilk_json_add_string(th, "type", req->enable_thinking ? "enabled" : "disabled");
+            if (req->enable_thinking) {
+                csilk_json_add_number(th, "budget_tokens", 1024);
+            }
+            if (!csilk_json_add_object(ns, "thinking", th)) {
+                csilk_json_free(th);
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
         }
-        if (req->has_enable_thinking && spec->protocol != CM_PROTOCOL_OLLAMA &&
-            spec->protocol != CM_PROTOCOL_DASHSCOPE) {
-            csilk_json_add_bool(ctk, "enable_thinking", req->enable_thinking);
+        break;
+    case CM_PROTOCOL_GEMINI:
+        /* Gemini generateContent rejects top-level user/reasoning_effort/
+         * chat_template_kwargs with INVALID_ARGUMENT. */
+        break;
+    case CM_PROTOCOL_OPENAI_RESPONSES:
+        if (req->user && req->user[0]) {
+            csilk_json_add_string(ns, "user", req->user);
         }
-        csilk_json_add_object(ns, "chat_template_kwargs", ctk);
+        if (req->reasoning_effort && req->reasoning_effort[0]) {
+            csilk_json_t* r = csilk_json_object();
+            if (!r) {
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+            csilk_json_add_string(r, "effort", req->reasoning_effort);
+            if (!csilk_json_add_object(ns, "reasoning", r)) {
+                csilk_json_free(r);
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+        }
+        break;
+    default:
+        if (req->user && req->user[0]) {
+            csilk_json_add_string(ns, "user", req->user);
+        }
+        if (req->reasoning_effort && req->reasoning_effort[0]) {
+            csilk_json_add_string(ns, "reasoning_effort", req->reasoning_effort);
+        }
+        if (req->has_enable_thinking) {
+            if (spec->protocol == CM_PROTOCOL_OLLAMA) {
+                csilk_json_add_bool(ns, "think", req->enable_thinking);
+            } else if (spec->protocol == CM_PROTOCOL_DASHSCOPE) {
+                csilk_json_add_bool(ns, "enable_thinking", req->enable_thinking);
+            }
+        }
+        if (req->chat_template_kwargs ||
+            (req->has_enable_thinking && spec->protocol != CM_PROTOCOL_OLLAMA &&
+             spec->protocol != CM_PROTOCOL_DASHSCOPE)) {
+            csilk_json_t* ctk = req->chat_template_kwargs
+                                    ? csilk_json_copy((csilk_json_t*)req->chat_template_kwargs)
+                                    : csilk_json_object();
+            if (!ctk) {
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+            if (req->has_enable_thinking && spec->protocol != CM_PROTOCOL_OLLAMA &&
+                spec->protocol != CM_PROTOCOL_DASHSCOPE) {
+                csilk_json_add_bool(ctk, "enable_thinking", req->enable_thinking);
+            }
+            if (!csilk_json_add_object(ns, "chat_template_kwargs", ctk)) {
+                csilk_json_free(ctk);
+                csilk_json_free(ns);
+                csilk_json_free(root);
+                return nullptr;
+            }
+        }
+        break;
     }
 
-    csilk_json_add_object(root, spec->options_ns, ns);
+    if (csilk_json_object_size(ns) == 0) {
+        csilk_json_free(ns);
+        csilk_json_free(root);
+        return nullptr;
+    }
+    if (!csilk_json_add_object(root, spec->options_ns, ns)) {
+        csilk_json_free(ns);
+        csilk_json_free(root);
+        return nullptr;
+    }
     char* out = csilk_json_serialize(root, nullptr);
     csilk_json_free(root);
     return out;
@@ -474,7 +660,12 @@ cmodel_stream_event_cb(const cm_event_t* event, void* userdata)
     case CM_EVENT_CONTENT_DELTA: {
         cm_str_view_t tv = event->as.text;
         if (tv.data && tv.len > 0) {
-            if (!append_cm_view(&acc->res->content, &acc->content_len, tv)) {
+            if (tv.len > CMODEL_MAX_STREAM_BYTES ||
+                acc->content_len + acc->reasoning_len > CMODEL_MAX_STREAM_BYTES - tv.len) {
+                acc->overflow = true;
+                return CM_STREAM_STOP;
+            }
+            if (!append_cm_view(&acc->res->content, &acc->content_len, &acc->content_cap, tv)) {
                 acc->oom = true;
                 return CM_STREAM_STOP;
             }
@@ -493,7 +684,15 @@ cmodel_stream_event_cb(const cm_event_t* event, void* userdata)
     case CM_EVENT_THINKING_DELTA: {
         cm_str_view_t tv = event->as.text;
         if (tv.data && tv.len > 0) {
-            if (!append_cm_view(&acc->res->reasoning_content, &acc->reasoning_len, tv)) {
+            if (tv.len > CMODEL_MAX_STREAM_BYTES ||
+                acc->content_len + acc->reasoning_len > CMODEL_MAX_STREAM_BYTES - tv.len) {
+                acc->overflow = true;
+                return CM_STREAM_STOP;
+            }
+            if (!append_cm_view(&acc->res->reasoning_content,
+                                &acc->reasoning_len,
+                                &acc->reasoning_cap,
+                                tv)) {
                 acc->oom = true;
                 return CM_STREAM_STOP;
             }
@@ -540,16 +739,19 @@ populate_sync_response(const cm_chat_response_t* cm_resp, csilk_ai_chat_response
 {
     const cm_message_t* msg = cm_chat_response_get_message(cm_resp);
     if (msg) {
-        size_t content_len = 0;
-        size_t reasoning_len = 0;
+        size_t content_len = 0, content_cap = 0;
+        size_t reasoning_len = 0, reasoning_cap = 0;
         for (size_t i = 0; i < msg->part_count; i++) {
             const cm_content_part_t* p = &msg->parts[i];
             if (p->type == CM_PART_TEXT || p->type == CM_PART_JSON || p->type == CM_PART_REFUSAL) {
-                if (!append_cm_view(&res->content, &content_len, p->as.text)) {
+                if (!append_cm_view(&res->content, &content_len, &content_cap, p->as.text)) {
                     return -1;
                 }
             } else if (p->type == CM_PART_THINKING) {
-                if (!append_cm_view(&res->reasoning_content, &reasoning_len, p->as.thinking.text)) {
+                if (!append_cm_view(&res->reasoning_content,
+                                    &reasoning_len,
+                                    &reasoning_cap,
+                                    p->as.thinking.text)) {
                     return -1;
                 }
             }
@@ -592,7 +794,9 @@ cmodel_driver_chat(void*                          state_ptr,
     cm_error_init(&err, nullptr);
 
     cm_status_t  rc = CM_OK;
-    cm_client_t* client = cmodel_get_or_create_client(st, model, req->timeout_ms, &err, &rc);
+    bool         client_uncached = false;
+    cm_client_t* client =
+        cmodel_acquire_client(st, model, req->timeout_ms, &client_uncached, &err, &rc);
     if (!client) {
         res->error_message = format_cm_error(rc, &err);
         cm_error_cleanup(&err);
@@ -744,15 +948,21 @@ cmodel_driver_chat(void*                          state_ptr,
             .req = req,
             .res = res,
             .content_len = 0,
+            .content_cap = 0,
             .reasoning_len = 0,
+            .reasoning_cap = 0,
             .oom = false,
+            .overflow = false,
         };
         rc = cm_chat_stream(client, &cm_req, nullptr, cmodel_stream_event_cb, &acc, &err);
-        if (acc.oom) {
-            res->error_message = strdup("Out of memory accumulating streamed chat response");
+        if (acc.oom || acc.overflow) {
+            csilk_ai_chat_response_free(res);
+            res->error_message = strdup(acc.overflow ? "Streamed chat response exceeded size limit"
+                                                     : "Out of memory accumulating streamed chat response");
             goto cleanup;
         }
         if (rc != CM_OK) {
+            csilk_ai_chat_response_free(res);
             res->error_message = format_cm_error(rc, &err);
             goto cleanup;
         }
@@ -772,6 +982,7 @@ cmodel_driver_chat(void*                          state_ptr,
             goto cleanup;
         }
         if (!cm_resp || populate_sync_response(cm_resp, res) != 0) {
+            csilk_ai_chat_response_free(res);
             res->error_message = strdup("Failed to decode chat response");
             cm_chat_response_destroy(cm_resp);
             goto cleanup;
@@ -785,6 +996,7 @@ cmodel_driver_chat(void*                          state_ptr,
     }
 
 cleanup:
+    cmodel_release_client(st, client, client_uncached);
     free(prov_opts);
     free(stop_views);
     if (schema_strs) {
@@ -821,7 +1033,8 @@ cmodel_driver_embeddings(void*                           state_ptr,
     cm_error_init(&err, nullptr);
 
     cm_status_t  rc = CM_OK;
-    cm_client_t* client = cmodel_get_or_create_client(st, model, 0, &err, &rc);
+    bool         client_uncached = false;
+    cm_client_t* client = cmodel_acquire_client(st, model, 0, &client_uncached, &err, &rc);
     if (!client) {
         res->error_message = format_cm_error(rc, &err);
         cm_error_cleanup(&err);
@@ -836,6 +1049,7 @@ cmodel_driver_embeddings(void*                           state_ptr,
 
     cm_embedding_response_t* eresp = nullptr;
     rc = cm_embeddings(client, &ereq, nullptr, &eresp, &err);
+    cmodel_release_client(st, client, client_uncached);
     if (rc != CM_OK || !eresp) {
         res->error_message = format_cm_error(rc, &err);
         cm_embedding_response_destroy(eresp);

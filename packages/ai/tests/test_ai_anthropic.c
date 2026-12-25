@@ -409,6 +409,34 @@ test_chat_streaming_tools(void)
     printf("  passed\n");
 }
 
+static void
+test_security_and_options(void)
+{
+    printf("Testing CRLF api_key rejection and Anthropic provider options...\n");
+    assert(csilk_ai_new("openai", "sk-bad\r\nX-Inject: 1", get_base_url()) == NULL);
+    assert(csilk_ai_new("anthropic", "sk-ant\nX-Inject: 1", get_base_url()) == NULL);
+
+    csilk_ai_t* ai = csilk_ai_new("anthropic", "sk-ant-mock", get_base_url());
+    assert(ai != NULL);
+    csilk_ai_message_t      msg = {.role = "user", .content = "hello"};
+    csilk_ai_chat_request_t req = {
+        .model = "claude-3-5-sonnet-20241022",
+        .messages = &msg,
+        .message_count = 1,
+        .user = "u-123",
+        .reasoning_effort = "high",
+        .has_enable_thinking = true,
+        .enable_thinking = true,
+        .timeout_ms = 5000,
+    };
+    csilk_ai_chat_response_t res = {0};
+    assert(csilk_ai_chat(ai, &req, &res) == 0);
+    assert(res.content != NULL);
+    csilk_ai_chat_response_free(&res);
+    csilk_ai_free(ai);
+    printf("  passed\n");
+}
+
 int
 main(void)
 {
@@ -423,6 +451,7 @@ main(void)
     test_chat_tools_non_streaming();
     test_chat_streaming();
     test_chat_streaming_tools();
+    test_security_and_options();
 
     stop_mock_server();
     printf("All test_ai_anthropic tests passed!\n");

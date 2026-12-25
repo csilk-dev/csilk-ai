@@ -34,6 +34,8 @@ typedef struct {
     char*        model;
     int          timeout_ms;
     cm_client_t* client;
+    size_t       in_flight;
+    uint64_t     last_used;
 } cmodel_client_entry_t;
 
 typedef struct {
@@ -44,14 +46,18 @@ typedef struct {
     cmodel_client_entry_t*      clients;
     size_t                      client_count;
     size_t                      client_cap;
+    uint64_t                    client_clock;
 } cmodel_state_t;
 
 typedef struct {
     const csilk_ai_chat_request_t* req;
     csilk_ai_chat_response_t*      res;
     size_t                         content_len;
+    size_t                         content_cap;
     size_t                         reasoning_len;
+    size_t                         reasoning_cap;
     bool                           oom;
+    bool                           overflow;
 } cmodel_stream_acc_t;
 
 void*
